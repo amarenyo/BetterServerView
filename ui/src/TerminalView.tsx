@@ -64,6 +64,7 @@ export function TerminalView({
   const [stuck, setStuck] = useState(false);
   const lastDataRef = useRef(Date.now());
   const keysSinceDataRef = useRef(0);
+  const stuckTimerRef = useRef(0);
   const tailRef = useRef('');
   const [bg, setBg] = useState(() => findTheme(getTermSettings().theme).bg);
   activeRef.current = active;
@@ -174,12 +175,19 @@ export function TerminalView({
         void api.sshInput(tabId, toB64(d)).catch(() => undefined);
         inputRef.current?.(d);
         keysSinceDataRef.current++;
-        if (
-          keysSinceDataRef.current >= 4 &&
-          Date.now() - lastDataRef.current > 6000 &&
-          !/pass(word|phrase|wort)|\bpin\b|\[sudo\]/i.test(tailRef.current)
-        )
-          setStuck(true);
+        // Judge only after the first unanswered key had a fair chance: wait 6 s from that key, and flag only if still nothing came back
+        if (keysSinceDataRef.current === 1) {
+          window.clearTimeout(stuckTimerRef.current);
+          stuckTimerRef.current = window.setTimeout(() => {
+            if (
+              keysSinceDataRef.current >= 4 &&
+              statusRef.current === 'connected' &&
+              term.buffer.active.type !== 'alternate' &&
+              !/pass(word|phrase|wort)|\bpin\b|\[sudo\]/i.test(tailRef.current)
+            )
+              setStuck(true);
+          }, 6000);
+        }
       }
       else if (d === '\r' && (statusRef.current === 'closed' || statusRef.current === 'error')) reconnectRef.current();
     });
@@ -206,6 +214,7 @@ export function TerminalView({
       if (e.event === 'ssh.data') {
         lastDataRef.current = Date.now();
         keysSinceDataRef.current = 0;
+        window.clearTimeout(stuckTimerRef.current);
         tailRef.current = (tailRef.current + atob(e.data)).slice(-80);
         setStuck((v) => (v ? false : v));
         term.write(fromB64(e.data));
