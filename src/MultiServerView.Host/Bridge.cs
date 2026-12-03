@@ -765,6 +765,24 @@ public sealed class Bridge : IDisposable
             }
             case "sftp.checksum":
                 return new { sha256 = await Sftp(p).ChecksumAsync(Str(p, "path")) };
+            case "sftp.dragOut":
+            {
+                // Server files dragged out of the window: downloaded into a temporary folder the moment a program takes them.
+                var session = Sftp(p);
+                var paths = Strings(p, "paths");
+                var drag = _platform.StartFileDragAsync(() =>
+                {
+                    var dir = DragFolder();
+                    Task.Run(async () =>
+                    {
+                        foreach (var path in paths) await session.DownloadAsync(path, dir, _ => { }, CancellationToken.None);
+                    }).GetAwaiter().GetResult();
+                    return Directory.EnumerateFileSystemEntries(dir).ToList();
+                });
+                if (drag == null) throw new InvalidOperationException("Dragging files out of the window is not supported on this system.");
+                var result = await drag;
+                return new { delivered = result.Delivered, error = result.Error, inside = result.Inside, x = result.X, y = result.Y };
+            }
             case "sftp.openExternal":
                 await OpenExternalAsync(Str(p, "sessionId"), Sftp(p), Str(p, "path"));
                 return null;
@@ -1323,6 +1341,23 @@ public sealed class Bridge : IDisposable
     /// Downloads the file to a temp folder, opens it with the program Windows associates with it and uploads it again
     /// every time it is saved. The session event "sftp.externalSaved" tells the UI.
     /// </summary>
+    /// <summary>A new, empty temporary folder for files dragged out of the window; folders of earlier drags older than a day are removed.</summary>
+    private static string DragFolder()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MultiServerView", "drag");
+        try
+        {
+            if (Directory.Exists(root))
+                foreach (var old in Directory.EnumerateDirectories(root))
+                    if (Directory.GetCreationTimeUtc(old) < DateTime.UtcNow.AddDays(-1))
+                        try { Directory.Delete(old, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* still in use */ }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* cleaning up is optional */ }
+        var dir = Path.Combine(root, Guid.NewGuid().ToString("N")[..12]);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
     private async Task OpenExternalAsync(string sessionId, SftpSession session, string remotePath)
     {
         var name = remotePath.TrimEnd('/').Split('/').Last();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
-import { api, onEvent } from './bridge';
+import { api, getPlatform, onEvent } from './bridge';
 import { askConfirm } from './Confirm';
 import { ContextMenu, type MenuItem } from './ContextMenu';
 import {
@@ -64,6 +64,7 @@ export function SftpView({
   const [props, setProps] = useState<null | { side: Side; entries: FileEntry[] }>(null);
   const [overwrite, setOverwrite] = useState<null | { names: string[]; resolve: (c: OverwriteChoice) => void }>(null);
   const dragFrom = useRef<Side | null>(null);
+  const dragItems = useRef<FileEntry[] | null>(null);
   const paneEls = { local: useRef<HTMLElement>(null), remote: useRef<HTMLElement>(null) };
   const noticeTimer = useRef<number | undefined>(undefined);
 
@@ -90,6 +91,16 @@ export function SftpView({
   const local = useSftpPane('local', loadLocal);
   const remote = useSftpPane('remote', loadRemote);
   const pane = (side: Side) => (side === 'local' ? local : remote);
+  // Where each side was: a reconnect opens the same folders again instead of the home folder
+  const lastRemote = useRef('');
+  const lastLeft = useRef<{ id: string; path: string }>({ id: '', path: '' });
+  if (remote.data?.path) lastRemote.current = remote.data.path;
+  if (local.data?.path !== undefined && local.data.path !== '') lastLeft.current = { id: leftId, path: local.data.path };
+  // Windows: files of a server can be dragged out of the window (Explorer, desktop)
+  const nativeDrag = useRef(false);
+  useEffect(() => {
+    void getPlatform().then((p) => (nativeDrag.current = p.platform === 'windows'));
+  }, []);
 
   const bmKey = (side: Side) => `msv-sftp-bm-${side === 'remote' ? server.id : leftId || 'local'}`;
   const [bookmarks, setBookmarks] = useState<Record<Side, string[]>>(() => ({ local: loadBookmarks('msv-sftp-bm-local'), remote: loadBookmarks(`msv-sftp-bm-${server.id}`) }));
@@ -122,6 +133,15 @@ export function SftpView({
       .then(async ({ home }) => {
         if (cancelled) return;
         setStatus('connected');
+        const last = lastRemote.current;
+        if (last && last !== home) {
+          try {
+            await remote.navigate(last);
+            return;
+          } catch {
+            /* the folder is gone (or not allowed any more): start at home */
+          }
+        }
         await remote.navigate(home);
       })
       .catch((e: Error) => {
@@ -143,9 +163,14 @@ export function SftpView({
     local.reset();
     setLeftAuth(false);
     setBookmarks((prev) => ({ ...prev, local: loadBookmarks(`msv-sftp-bm-${leftId || 'local'}`) }));
+    const before = lastLeft.current.id === leftId ? lastLeft.current.path : '';
     if (!leftId) {
       setLeftReady(true);
-      void api.localBrowse('').then((r) => !cancelled && local.show(r)).catch(() => undefined);
+      void api
+        .localBrowse(before)
+        .catch(() => api.localBrowse(''))
+        .then((r) => !cancelled && local.show(r))
+        .catch(() => undefined);
       return () => {
         cancelled = true;
       };
@@ -158,7 +183,7 @@ export function SftpView({
       .then(async ({ home }) => {
         // switched away while it was still connecting: do not keep the connection
         if (cancelled) return void api.sftpClose(leftSid).catch(() => undefined);
-        const listing = await api.sftpList(leftSid, home);
+        const listing = before ? await api.sftpList(leftSid, before).catch(() => api.sftpList(leftSid, home)) : await api.sftpList(leftSid, home);
         if (cancelled) return;
         local.show(listing);
         setLeftReady(true);
@@ -388,13 +413,47 @@ export function SftpView({
     const m = pane(side);
     if (!m.sel.has(entry.path)) m.setSel(new Set([entry.path]));
     dragFrom.current = side;
+    // what is dragged, fixed now: the selection state of this render is already outdated when the drop comes
+    const items = m.sel.has(entry.path) ? m.selected() : [entry];
+    dragItems.current = items;
+    if (nativeDrag.current && kind(side) === 'remote' && (side === 'local' ? leftReady : connected)) {
+      // A drag of Windows itself: it can leave the window. The files are only downloaded when Explorer (or another
+      // program) takes them; dropped on the other pane of this window, it is a normal transfer (see onDropOnPane).
+      e.preventDefault();
+      const paths = items.map((x) => x.path);
+      void api
+        .sftpDragOut(sid(side), paths)
+        .then((r) => {
+          if (r.inside) return dropInside.current(r.x, r.y);
+          if (r.error) setError(`Could not hand the files over: ${r.error}`);
+          else if (r.delivered) flash(paths.length === 1 ? 'Downloaded and handed over.' : `${paths.length} items downloaded and handed over.`);
+        })
+        .catch(fail)
+        .finally(() => {
+          if (dragFrom.current === side) dragFrom.current = null;
+          if (dragItems.current === items) dragItems.current = null;
+        });
+      return;
+    }
     e.dataTransfer.setData('application/x-msv-side', side);
     e.dataTransfer.effectAllowed = 'copyMove';
   };
-  const draggedEntries = (side: Side) => {
-    const m = pane(side);
-    return m.selected();
+  /** A drag of Windows that ended on this window: find the pane (and folder) under the mouse and do what a drop there does. */
+  const dropInsideAt = (x: number, y: number) => {
+    const el = document.elementFromPoint(x, y);
+    if (!el) return;
+    const target = (['local', 'remote'] as Side[]).find((s) => paneEls[s].current?.contains(el));
+    if (!target) return;
+    const row = el.closest<HTMLElement>('[data-path]');
+    const folder = row ? pane(target).view.find((en) => en.path === row.dataset.path && en.isDir) : undefined;
+    const fake = {} as DragEvent;
+    if (folder) onDropOnFolder(target, folder, fake);
+    else onDropOnPane(target, fake);
   };
+  // the drag ends long after it started: always use the handler of the latest render
+  const dropInside = useRef(dropInsideAt);
+  dropInside.current = dropInsideAt;
+  const draggedEntries = (side: Side) => dragItems.current ?? pane(side).selected();
   const onDropOnPane = (target: Side, _e: DragEvent) => {
     const from = dragFrom.current;
     dragFrom.current = null;

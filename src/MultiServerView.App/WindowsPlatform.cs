@@ -24,6 +24,10 @@ internal sealed class WindowsPlatform : IHostPlatform
 
     public string Name => "windows";
     public IBrowserController? Browser { get; set; }
+
+    /// <summary>Set by the window: runs the drag on the UI thread.</summary>
+    public Func<Func<IReadOnlyList<string>>, Task<FileDragResult>>? FileDrag { get; set; }
+    public Task<FileDragResult>? StartFileDragAsync(Func<IReadOnlyList<string>> materialize) => FileDrag?.Invoke(materialize);
     public bool CustomTitleBar => true;
     public ISecretProtector Secrets { get; } = new DpapiProtector();
 

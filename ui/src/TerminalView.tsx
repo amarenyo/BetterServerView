@@ -11,6 +11,11 @@ import { PasswordPrompt, isAuthError, type Credentials } from './PasswordPrompt'
 import type { Server, SessionStatus } from './types';
 
 
+/** Leaves the screen content alone, but turns off every input mode a remote program may have left on. */
+const RESET_MODES =
+  '\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l' + // mouse + focus reports
+  '\x1b[?2004l\x1b[?1l\x1b>\x1b[?1049l\x1b[?25h\x1b[r\x1b[0m'; // bracketed paste, cursor keys, keypad, full-screen buffer, cursor, scroll region, colours
+
 /**
  * An SSH terminal (xterm.js). Stays mounted as long as the tab is open - even when you switch to
  * another tab (it is only hidden then). That way scrollback and connection are not lost.
@@ -222,6 +227,7 @@ export function TerminalView({
       else if (e.event === 'ssh.info') term.writeln(`\x1b[2m${e.message}\x1b[0m`);
       else if (e.event === 'ssh.closed') {
         setStatus('closed');
+        term.write(RESET_MODES);
         term.writeln(`\r\n\x1b[33m● Disconnected${e.reason ? ` (${e.reason})` : ''}. Press Enter to reconnect.\x1b[0m`);
       }
     });
@@ -274,6 +280,9 @@ export function TerminalView({
     if (!term || !fit) return;
     let cancelled = false;
 
+    // Modes the previous program switched on (mouse tracking of tmux/htop, ...) must not survive into the new session:
+    // otherwise every mouse move is typed into the new shell as "35;171;12M"
+    term.write(RESET_MODES);
     if (reconnectKey > 0) term.writeln('\x1b[2m────────── new connection ──────────\x1b[0m');
     term.writeln(
       server.protocol === 'local'

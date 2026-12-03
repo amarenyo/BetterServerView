@@ -40,8 +40,8 @@ A two-pane file browser in the style of WinSCP. The left pane works on your PC t
 
 | Area | What you can do |
 |---|---|
-| **Transfer** | Drag & drop, whole folders, progress, speed and cancel, overwrite choices (all / only older / skip) |
-| **Navigate** | Editable path bar, back and forward history, bookmarks, sortable columns, filter, hidden-files switch |
+| **Transfer** | Drag & drop, whole folders, progress, speed and cancel, overwrite choices (all / only older / skip); on Windows also straight out of the window into Explorer, the desktop or another program |
+| **Navigate** | Editable path bar, back and forward history, bookmarks, sortable columns, filter, hidden-files switch; a reconnect opens the same folders again |
 | **Select** | Multi-select with masks, right-click menus, move by dragging onto a folder |
 | **Edit** | Open remote files in your own editor (uploaded again on every save), or use the built-in text editor |
 | **Inspect** | Change permissions (chmod, also recursive), folder sizes, SHA-256 checksums, compare folders |
