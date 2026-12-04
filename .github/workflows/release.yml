@@ -35,8 +35,13 @@ jobs:
       - name: Version from tag
         id: ver
         shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $v = '${{ github.ref_name }}'.TrimStart('v')
+          if ($env:REF_NAME -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: $($env:REF_NAME)"
+          }
+          $v = $env:REF_NAME.Substring(1)
           "v=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
       - name: Tests (Core)
@@ -49,15 +54,19 @@ jobs:
           npm run build
 
       - name: Publish app (win-x64, self-contained)
-        run: >
-          dotnet publish src/MultiServerView.App -c Release -r win-x64 --self-contained true
-          -p:PublishReadyToRun=false -p:Version=${{ steps.ver.outputs.v }} -o publish
+        shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.v }}
+        run: |
+          dotnet publish src/MultiServerView.App -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=false "-p:Version=$env:VER" -o publish
 
       # The command line tool "msv" goes into the same folder (it shares the runtime), so the installer and the ZIP contain it.
       - name: Publish msv (command line tool, win-x64)
-        run: >
-          dotnet publish src/MultiServerView.Cli -c Release -r win-x64 --self-contained true
-          -p:PublishReadyToRun=false -p:Version=${{ steps.ver.outputs.v }} -o publish
+        shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.v }}
+        run: |
+          dotnet publish src/MultiServerView.Cli -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=false "-p:Version=$env:VER" -o publish
 
       # Start the finished app once on the real runner (window, vault, DPAPI, MCP); a failure stops the release.
       - name: App self-test on Windows
@@ -73,15 +82,19 @@ jobs:
 
       - name: Create portable ZIP
         shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.v }}
         run: |
-          $v = '${{ steps.ver.outputs.v }}'
+          $v = $env:VER
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path publish\* -DestinationPath "dist\MultiServerView-$v-portable-win-x64.zip"
 
       - name: Build installer
         shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.v }}
         run: |
-          $v = '${{ steps.ver.outputs.v }}'
+          $v = $env:VER
           choco install innosetup -y --no-progress
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" "/DSourceDir=..\publish" installer\MultiServerView.iss
 
@@ -110,7 +123,12 @@ jobs:
 
       - name: Version from tag
         id: ver
-        run: echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Tests (Core, on Linux)
         run: dotnet test tests/MultiServerView.Core.Tests -c Release
@@ -122,10 +140,14 @@ jobs:
           npm run build
 
       - name: Publish app (linux-x64, self-contained)
-        run: dotnet publish src/MultiServerView.Linux -c Release -r linux-x64 --self-contained true -p:Version=${{ steps.ver.outputs.v }} -o out/msv
+        env:
+          VER: ${{ steps.ver.outputs.v }}
+        run: dotnet publish src/MultiServerView.Linux -c Release -r linux-x64 --self-contained true "-p:Version=$VER" -o out/msv
 
       - name: Publish msv (command line tool, linux-x64)
-        run: dotnet publish src/MultiServerView.Cli -c Release -r linux-x64 --self-contained true -p:Version=${{ steps.ver.outputs.v }} -o out/msv
+        env:
+          VER: ${{ steps.ver.outputs.v }}
+        run: dotnet publish src/MultiServerView.Cli -c Release -r linux-x64 --self-contained true "-p:Version=$VER" -o out/msv
 
       - name: Self-test (no window)
         run: |
@@ -136,7 +158,9 @@ jobs:
         run: sudo apt-get install -y desktop-file-utils rpm
 
       - name: Build .deb, .rpm, AppImage and .tar.gz
-        run: bash packaging/linux/build-packages.sh out/msv "${{ steps.ver.outputs.v }}" dist
+        env:
+          VER: ${{ steps.ver.outputs.v }}
+        run: bash packaging/linux/build-packages.sh out/msv "$VER" dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -159,7 +183,13 @@ jobs:
           path: linux-files
 
       - name: Build, install and test the Arch package
-        run: bash packaging/linux/build-arch.sh "linux-files/MultiServerView-${GITHUB_REF_NAME#v}-linux-x64.tar.gz" "${GITHUB_REF_NAME#v}" arch-out
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          ver="${GITHUB_REF_NAME#v}"
+          bash packaging/linux/build-arch.sh "linux-files/MultiServerView-${ver}-linux-x64.tar.gz" "$ver" arch-out
 
       - uses: actions/upload-artifact@v4
         with:
@@ -184,8 +214,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME" >&2
+            exit 1
+          fi
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -la dist
-          gh release create '${{ github.ref_name }}' dist/* --title '${{ github.ref_name }}' --generate-notes \
+          gh release create "$TAG_NAME" dist/* --title "$TAG_NAME" --generate-notes \
             --notes 'Windows: the installer needs no admin rights, the ZIP is portable. SmartScreen may warn on first start because the files are not code-signed yet (More info, then Run anyway). Linux: .deb (Debian/Ubuntu), .rpm (Fedora/RHEL), .AppImage or .tar.gz, and multiserverview-bin-x86_64.pkg.tar.zst for Arch (install: pacman -U), see the README.'

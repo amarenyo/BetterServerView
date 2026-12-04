@@ -20,6 +20,7 @@ public sealed class WebSocketTcpProxy : IDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, (string host, int port, DateTime expires)> _tokens = new();
+    private readonly ConcurrentDictionary<Guid, WebSocket> _activeSockets = new();
     private Task? _acceptLoop;
 
     public WebSocketTcpProxy()
@@ -53,6 +54,17 @@ public sealed class WebSocketTcpProxy : IDisposable
         return $"ws://127.0.0.1:{Port}/{token}";
     }
 
+    /// <summary>Invalidates all pending tokens and closes all active VNC WebSocket tunnels (e.g. on vault lock).</summary>
+    public void CloseAll()
+    {
+        _tokens.Clear();
+        foreach (var kv in _activeSockets.ToArray())
+        {
+            if (_activeSockets.TryRemove(kv.Key, out var ws))
+                try { ws.Abort(); ws.Dispose(); } catch (Exception) { /* already closed */ }
+        }
+    }
+
     private async Task AcceptLoop()
     {
         var token = _cts.Token;
@@ -71,6 +83,20 @@ public sealed class WebSocketTcpProxy : IDisposable
         }
     }
 
+    private bool IsAllowedHost(string? host) =>
+        host != null && (
+            host.Equals($"127.0.0.1:{Port}", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals($"localhost:{Port}", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals($"[::1]:{Port}", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsAllowedOrigin(string? origin)
+    {
+        if (string.IsNullOrEmpty(origin)) return true;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+        return (uri.Scheme == "https" && uri.Host.Equals("app.msv", StringComparison.OrdinalIgnoreCase))
+               || (uri.Scheme is "http" or "https" && uri.IsLoopback);
+    }
+
     private async Task HandleAsync(TcpClient client)
     {
         using var _ = client;
@@ -81,8 +107,9 @@ public sealed class WebSocketTcpProxy : IDisposable
             var handshake = await ReadHandshakeAsync(stream, _cts.Token);
             if (handshake == null) return;
 
-            var (token, wsKey, wantsBinary) = handshake.Value;
-            if (!_tokens.TryRemove(token, out var target) || target.expires < DateTime.UtcNow)
+            var (token, wsKey, wantsBinary, hostHeader, originHeader) = handshake.Value;
+            if (!IsAllowedHost(hostHeader) || !IsAllowedOrigin(originHeader)
+                || !_tokens.TryRemove(token, out var target) || target.expires < DateTime.UtcNow)
             {
                 await WriteAsync(stream, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
                 return;
@@ -112,7 +139,16 @@ public sealed class WebSocketTcpProxy : IDisposable
                 KeepAliveInterval = TimeSpan.FromSeconds(30)
             });
 
-            await Pump(ws, remote.GetStream(), _cts.Token);
+            var sockId = Guid.NewGuid();
+            _activeSockets[sockId] = ws;
+            try
+            {
+                await Pump(ws, remote.GetStream(), _cts.Token);
+            }
+            finally
+            {
+                _activeSockets.TryRemove(sockId, out var _removed);
+            }
         }
         catch (Exception ex) when (ex is IOException or SocketException or WebSocketException or OperationCanceledException or ObjectDisposedException)
         {
@@ -163,21 +199,27 @@ public sealed class WebSocketTcpProxy : IDisposable
         }
     }
 
-    /// <summary>Reads the HTTP upgrade request. Returns: token (from the path), Sec-WebSocket-Key, whether the subprotocol "binary" is wanted.</summary>
-    private static async Task<(string token, string key, bool binary)?> ReadHandshakeAsync(NetworkStream stream, CancellationToken ct)
+    /// <summary>Reads the HTTP upgrade request. Returns: token (from the path), Sec-WebSocket-Key, binary flag, Host and Origin headers.</summary>
+    private static async Task<(string token, string key, bool binary, string? host, string? origin)?> ReadHandshakeAsync(NetworkStream stream, CancellationToken ct)
     {
         var sb = new StringBuilder();
         var buf = new byte[1];
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var terminated = false;
 
         while (sb.Length < 8192)
         {
             var n = await stream.ReadAsync(buf, timeout.Token);
             if (n == 0) return null;
             sb.Append((char)buf[0]);
-            if (sb.Length >= 4 && sb[^4] == '\r' && sb[^3] == '\n' && sb[^2] == '\r' && sb[^1] == '\n') break;
+            if (sb.Length >= 4 && sb[^4] == '\r' && sb[^3] == '\n' && sb[^2] == '\r' && sb[^1] == '\n')
+            {
+                terminated = true;
+                break;
+            }
         }
+        if (!terminated) return null;
 
         var lines = sb.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
         if (lines.Length == 0) return null;
@@ -187,6 +229,8 @@ public sealed class WebSocketTcpProxy : IDisposable
         var token = request[1].Trim('/').Split('?')[0];
 
         string? key = null;
+        string? host = null;
+        string? origin = null;
         var binary = false;
         foreach (var line in lines.Skip(1))
         {
@@ -195,11 +239,13 @@ public sealed class WebSocketTcpProxy : IDisposable
             var name = line[..idx].Trim();
             var value = line[(idx + 1)..].Trim();
             if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase)) key = value;
+            else if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) host = value;
+            else if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase)) origin = value;
             else if (name.Equals("Sec-WebSocket-Protocol", StringComparison.OrdinalIgnoreCase))
                 binary = value.Split(',').Any(p => p.Trim().Equals("binary", StringComparison.OrdinalIgnoreCase));
         }
 
-        return key == null ? null : (token, key, binary);
+        return key == null ? null : (token, key, binary, host, origin);
     }
 
     private static async Task WriteAsync(NetworkStream stream, string text)
@@ -211,6 +257,7 @@ public sealed class WebSocketTcpProxy : IDisposable
 
     public void Dispose()
     {
+        CloseAll();
         _cts.Cancel();
         try { _listener.Stop(); } catch { /* does not matter */ }
         _cts.Dispose();

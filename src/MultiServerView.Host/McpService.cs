@@ -19,6 +19,7 @@ public sealed class McpService : IMcpBackend, IDisposable
     private readonly JumpResolver _jumps;
     private readonly HistoryStore? _history;
     private readonly Action? _onActivity;
+    private readonly Action? _onInvalidate;
     private readonly McpHandler _handler;
     private readonly McpConnectionPool<SshExecSession> _sshPool = new(TimeSpan.FromSeconds(90));
     private readonly McpConnectionPool<PooledSftp> _sftpPool = new(TimeSpan.FromSeconds(90));
@@ -31,13 +32,14 @@ public sealed class McpService : IMcpBackend, IDisposable
     private HashSet<string> _allowedWorkspaces = new(StringComparer.OrdinalIgnoreCase);
     private long _lastActivityTick = long.MinValue;
 
-    public McpService(VaultStore vault, Func<string, int, string, HostKeyTrust> check, JumpResolver jumps, IMcpExtraTools? extra = null, HistoryStore? history = null, Action? onActivity = null)
+    public McpService(VaultStore vault, Func<string, int, string, HostKeyTrust> check, JumpResolver jumps, IMcpExtraTools? extra = null, HistoryStore? history = null, Action? onActivity = null, Action? onInvalidate = null)
     {
         _vault = vault;
         _check = check;
         _jumps = jumps;
         _history = history;
         _onActivity = onActivity;
+        _onInvalidate = onInvalidate;
         _handler = new McpHandler(this, extra);
     }
 
@@ -53,11 +55,12 @@ public sealed class McpService : IMcpBackend, IDisposable
 
     public bool Running { get { lock (_gate) return _listener != null; } }
 
-    /// <summary>Closes all pooled SSH/SFTP connections (for example after vault lock or credential changes).</summary>
+    /// <summary>Closes all pooled SSH/SFTP connections and active MCP terminals (for example after vault lock, policy or credential changes).</summary>
     public void InvalidateConnections()
     {
         _sshPool.Clear();
         _sftpPool.Clear();
+        try { _onInvalidate?.Invoke(); } catch { /* cleanup must never break callers */ }
     }
 
     public void Apply(AppSettings settings)
@@ -65,37 +68,41 @@ public sealed class McpService : IMcpBackend, IDisposable
         var clear = false;
         lock (_gate)
         {
+            var nextAllowed = new HashSet<string>(settings.McpAllowedWorkspaces ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var policyChanged = _readOnly != settings.McpReadOnly || !_allowedWorkspaces.SetEquals(nextAllowed);
             _readOnly = settings.McpReadOnly;
-            _allowedWorkspaces = new HashSet<string>(settings.McpAllowedWorkspaces ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
-            if (settings.McpEnabled && _listener != null && _port == settings.McpPort && _token == settings.McpToken) return;
-            clear = _listener != null;
-            StopLocked();
-            Error = null;
-            if (!settings.McpEnabled || settings.McpToken.Length == 0)
+            _allowedWorkspaces = nextAllowed;
+            if (settings.McpEnabled && _listener != null && _port == settings.McpPort && _token == settings.McpToken)
             {
-                // Still clear below if the listener had been running
+                clear = policyChanged;
             }
             else
             {
-                try
+                clear = _listener != null || policyChanged;
+                StopLocked();
+                Error = null;
+                if (settings.McpEnabled && settings.McpToken.Length > 0)
                 {
-                    var listener = new HttpListener();
-                    listener.Prefixes.Add($"http://127.0.0.1:{settings.McpPort}/");
-                    try { listener.Prefixes.Add($"http://localhost:{settings.McpPort}/"); }
-                    catch (HttpListenerException) { /* 127.0.0.1 is already listening */ }
-                    listener.Start();
-                    var port = settings.McpPort;
-                    var token = settings.McpToken;
-                    var cts = new CancellationTokenSource();
-                    _listener = listener;
-                    _port = port;
-                    _token = token;
-                    _cts = cts;
-                    _ = Task.Run(() => LoopAsync(listener, port, token, cts.Token));
-                }
-                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
-                {
-                    Error = $"The MCP server could not start on port {settings.McpPort}: {ex.Message}";
+                    try
+                    {
+                        var listener = new HttpListener();
+                        listener.Prefixes.Add($"http://127.0.0.1:{settings.McpPort}/");
+                        try { listener.Prefixes.Add($"http://localhost:{settings.McpPort}/"); }
+                        catch (HttpListenerException) { /* 127.0.0.1 is already listening */ }
+                        listener.Start();
+                        var port = settings.McpPort;
+                        var token = settings.McpToken;
+                        var cts = new CancellationTokenSource();
+                        _listener = listener;
+                        _port = port;
+                        _token = token;
+                        _cts = cts;
+                        _ = Task.Run(() => LoopAsync(listener, port, token, cts.Token));
+                    }
+                    catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException)
+                    {
+                        Error = $"The MCP server could not start on port {settings.McpPort}: {ex.Message}";
+                    }
                 }
             }
         }
@@ -224,15 +231,15 @@ public sealed class McpService : IMcpBackend, IDisposable
         if (server.Protocol == Protocol.Winrm)
         {
             // Windows server without SSH: the command is PowerShell
-            return await AuditAsync(server, $"run_command (WinRM): {Snip(command, 80)}", async () =>
+            return await AuditAsync(server, "run_command (WinRM)", async () =>
             {
                 if (server.Username.Length == 0 || server.Password.Length == 0) throw new InvalidOperationException("This WinRM host needs a user name and a saved password.");
-                using var winrm = new MultiServerView.Core.Windows.WinRmClient(server.Host, server.Port, server.Username, server.Password);
+                using var winrm = new MultiServerView.Core.Windows.WinRmClient(server.Host, server.Port, server.Username, server.Password, _check);
                 var res = await winrm.RunPowerShellAsync(command, TimeSpan.FromSeconds(timeoutSeconds), ct);
                 return new McpExecResult(res.StdOut, res.StdErr, res.ExitCode, res.TimedOut);
             });
         }
-        return await AuditAsync(server, $"run_command: {Snip(command, 80)}", () => _sshPool.ExecuteAsync(
+        return await AuditAsync(server, "run_command", () => _sshPool.ExecuteAsync(
             server.Id,
             token => SshExecSession.ConnectAsync(server, key, _check, _jumps, token),
             s => s.IsConnected,

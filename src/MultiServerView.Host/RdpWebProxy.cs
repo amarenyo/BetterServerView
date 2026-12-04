@@ -6,6 +6,8 @@ using System.Net.WebSockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 
+using MultiServerView.Core;
+
 namespace MultiServerView.Host;
 
 /// <summary>
@@ -21,11 +23,14 @@ public sealed class RdpWebProxy : IDisposable
 
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentDictionary<string, (string Host, int Port, DateTimeOffset Expires)> _sessions = new();
+    private readonly ConcurrentDictionary<string, (string Host, int Port, string PinHost, int PinPort, DateTimeOffset Expires)> _sessions = new();
+    private readonly ConcurrentDictionary<Guid, WebSocket> _activeSockets = new();
+    private readonly Func<string, int, string, HostKeyTrust>? _checkCertificate;
     private readonly int _port;
 
-    public RdpWebProxy()
+    public RdpWebProxy(Func<string, int, string, HostKeyTrust>? checkCertificate = null)
     {
+        _checkCertificate = checkCertificate;
         for (var attempt = 0; ; attempt++)
         {
             var l = new TcpListener(IPAddress.Loopback, 0);
@@ -47,18 +52,30 @@ public sealed class RdpWebProxy : IDisposable
     }
 
     /// <summary>Registers a target and returns the WebSocket address the UI has to connect to.</summary>
-    public string Register(string host, int port)
+    public string Register(string host, int port, string? pinHost = null, int? pinPort = null)
     {
         var now = DateTimeOffset.UtcNow;
         foreach (var kv in _sessions)
             if (kv.Value.Expires <= now) _sessions.TryRemove(kv.Key, out _);
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-        _sessions[token] = (host, port, now + TokenTtl);
+        _sessions[token] = (host, port, pinHost ?? host, pinPort ?? port, now + TokenTtl);
         return $"ws://127.0.0.1:{_port}/rdp/{token}";
+    }
+
+    /// <summary>Invalidates all pending tokens and aborts active RDP WebSocket relays (e.g. on vault lock).</summary>
+    public void CloseAll()
+    {
+        _sessions.Clear();
+        foreach (var kv in _activeSockets.ToArray())
+        {
+            if (_activeSockets.TryRemove(kv.Key, out var ws))
+                try { ws.Abort(); ws.Dispose(); } catch (Exception) { /* already closed */ }
+        }
     }
 
     public void Dispose()
     {
+        CloseAll();
         try { _cts.Cancel(); } catch (ObjectDisposedException) { /* already disposed */ }
         try { _listener.Close(); } catch (Exception) { /* already closed */ }
         _cts.Dispose();
@@ -75,6 +92,14 @@ public sealed class RdpWebProxy : IDisposable
         }
     }
 
+    private static bool IsAllowedOrigin(string? origin)
+    {
+        if (string.IsNullOrEmpty(origin)) return true;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+        return (uri.Scheme == "https" && uri.Host.Equals("app.msv", StringComparison.OrdinalIgnoreCase))
+               || (uri.Scheme is "http" or "https" && uri.IsLoopback);
+    }
+
     private async Task HandleAsync(HttpListenerContext ctx)
     {
         var hostHeader = ctx.Request.Headers["Host"];
@@ -82,9 +107,10 @@ public sealed class RdpWebProxy : IDisposable
             hostHeader.Equals($"127.0.0.1:{_port}", StringComparison.OrdinalIgnoreCase) ||
             hostHeader.Equals($"localhost:{_port}", StringComparison.OrdinalIgnoreCase) ||
             hostHeader.Equals($"[::1]:{_port}", StringComparison.OrdinalIgnoreCase));
+        var originOk = IsAllowedOrigin(ctx.Request.Headers["Origin"]);
         var path = ctx.Request.Url?.AbsolutePath ?? "";
         var token = path.StartsWith("/rdp/", StringComparison.Ordinal) ? path[5..] : "";
-        if (!hostOk || !ctx.Request.IsWebSocketRequest || !_sessions.TryRemove(token, out var target) || target.Expires <= DateTimeOffset.UtcNow)
+        if (!hostOk || !originOk || !ctx.Request.IsWebSocketRequest || !_sessions.TryRemove(token, out var target) || target.Expires <= DateTimeOffset.UtcNow)
         {
             ctx.Response.StatusCode = 403;
             ctx.Response.Close();
@@ -95,18 +121,21 @@ public sealed class RdpWebProxy : IDisposable
         try { ws = (await ctx.AcceptWebSocketAsync(null)).WebSocket; }
         catch (Exception) { ctx.Response.Close(); return; }
 
+        var sockId = Guid.NewGuid();
+        _activeSockets[sockId] = ws;
         try
         {
-            await RunAsync(ws, target.Host, target.Port);
+            await RunAsync(ws, target.Host, target.Port, target.PinHost, target.PinPort);
         }
         catch (Exception) { /* connection ended */ }
         finally
         {
+            _activeSockets.TryRemove(sockId, out _);
             try { ws.Dispose(); } catch (Exception) { /* ignore */ }
         }
     }
 
-    private async Task RunAsync(WebSocket ws, string host, int port)
+    private async Task RunAsync(WebSocket ws, string host, int port, string pinHost, int pinPort)
     {
         var ct = _cts.Token;
         var first = await ReceiveMessageAsync(ws, ct);
@@ -125,6 +154,7 @@ public sealed class RdpWebProxy : IDisposable
         byte[] x224Response;
         SslStream tls;
         byte[] cert;
+        var certProblem = "";
         try
         {
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -139,15 +169,28 @@ public sealed class RdpWebProxy : IDisposable
             tls = new SslStream(network, false);
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
-                TargetHost = host,
+                TargetHost = pinHost,
                 EnabledSslProtocols = SslProtocols.None,
-                RemoteCertificateValidationCallback = (_, _, _, _) => true, // RDP servers use self-signed certificates; the client checks the key via CredSSP
+                RemoteCertificateValidationCallback = (_, remoteCert, _, errors) =>
+                {
+                    if (remoteCert == null) return false;
+                    if (errors == SslPolicyErrors.None) return true;
+                    if (_checkCertificate == null) return false;
+                    var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(remoteCert.GetRawCertData())).TrimEnd('=');
+                    if (_checkCertificate("rdp/" + pinHost, pinPort, fingerprint) == HostKeyTrust.Mismatch)
+                    {
+                        certProblem = $"The RDP certificate of {pinHost} changed. Remove \"rdp/{pinHost}:{pinPort}\" on Known hosts if expected.";
+                        return false;
+                    }
+                    return true;
+                },
             }, connectCts.Token);
             cert = tls.RemoteCertificate?.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Cert) ?? throw new InvalidOperationException("The server sent no certificate.");
         }
         catch (Exception ex)
         {
-            await SendAsync(ws, RdpCleanPath.EncodeError(502, ex is OperationCanceledException ? "Connection timed out." : ex.Message), ct);
+            var errMsg = !string.IsNullOrEmpty(certProblem) ? certProblem : ex is OperationCanceledException ? "Connection timed out." : ex.Message;
+            await SendAsync(ws, RdpCleanPath.EncodeError(502, errMsg), ct);
             return;
         }
 

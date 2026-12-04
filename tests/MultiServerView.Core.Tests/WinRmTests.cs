@@ -138,13 +138,17 @@ public class WinRmTests
     {
         var (client, fake) = NewClient();
         var scripts = new List<string>();
+        string? detectedMarker = null;
         fake.Run = line =>
         {
             var script = DecodeScript(line);
             scripts.Add(script);
             if (script.Contains("COMPUTERNAME")) return ("SRV01|C:\\Users\\admin\r\n", "", 0);
-            if (script.Contains("cd Windows")) return ("out-1\r\n__MSVCWD__C:\\Windows\r\n", "", 0);
-            return ("out-2\r\n__MSVCWD__C:\\Windows\r\n", "", 0);
+            var m = System.Text.RegularExpressions.Regex.Match(script, @"__MSVCWD_[0-9A-F]+__");
+            Assert.True(m.Success, "Expected randomized CWD marker in WinRM script.");
+            detectedMarker = m.Value;
+            if (script.Contains("cd Windows")) return ($"out-1\r\n{detectedMarker}C:\\Windows\r\n", "", 0);
+            return ($"out-2\r\n{detectedMarker}C:\\Windows\r\n", "", 0);
         };
         using var session = new WinRmTerminalSession(client, "win.example.com");
         var output = new StringBuilder();
@@ -157,13 +161,15 @@ public class WinRmTests
         session.Write(Encoding.UTF8.GetBytes("cd Windows\r"));
         for (var i = 0; i < 100 && !Out().Contains("PS C:\\Windows>"); i++) await Task.Delay(30);
         Assert.Contains("out-1", Out());
-        Assert.DoesNotContain("__MSVCWD__", Out()); // the marker is an internal detail
+        Assert.NotNull(detectedMarker);
+        Assert.DoesNotContain(detectedMarker!, Out()); // the marker is an internal detail
         Assert.Contains("PS C:\\Windows>", Out());
 
         session.Write(Encoding.UTF8.GetBytes("dir\r"));
         for (var i = 0; i < 100 && !Out().Contains("out-2"); i++) await Task.Delay(30);
         Assert.Contains("out-2", Out());
-        Assert.Contains("Set-Location -LiteralPath 'C:\\Windows'", scripts.Last()); // the folder of the last line is the start of the next
+        var expectedB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("C:\\Windows"));
+        Assert.Contains($"FromBase64String('{expectedB64}')", scripts.Last()); // the folder of the last line is passed safely via Base64
     }
 
     [Fact]

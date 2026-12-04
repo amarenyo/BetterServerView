@@ -12,6 +12,7 @@ public sealed class TelnetTerminalSession : ITerminalSession
 {
     private const byte IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, SE = 240;
     private const byte OptEcho = 1, OptSuppressGoAhead = 3, OptTerminalType = 24, OptWindowSize = 31;
+    private const int MaxSubBytes = 4096;
 
     private readonly string _host;
     private readonly int _port;
@@ -153,11 +154,11 @@ public sealed class TelnetTerminalSession : ITerminalSession
                             break;
                         case State.Sub:
                             if (b == IAC) state = State.SubIac;
-                            else sub.Add(b);
+                            else if (sub.Count < MaxSubBytes) sub.Add(b);
                             break;
                         case State.SubIac:
-                            if (b == SE) { SubNegotiation(sub); state = State.Data; }
-                            else { sub.Add(b); state = State.Sub; } // IAC IAC inside = 255
+                            if (b == SE) { SubNegotiation(sub); sub.Clear(); state = State.Data; }
+                            else { if (sub.Count < MaxSubBytes) sub.Add(b); state = State.Sub; } // IAC IAC inside = 255
                             break;
                     }
                 }

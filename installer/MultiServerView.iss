@@ -44,16 +44,27 @@ Name: "{group}\MultiServerView"; Filename: "{app}\MultiServerView.exe"
 Name: "{autodesktop}\MultiServerView"; Filename: "{app}\MultiServerView.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:BuildNewPath}"; Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
 
 [Run]
-Filename: "{app}\MultiServerView.exe"; Description: "Start MultiServerView"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\MultiServerView.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunch
+Filename: "{app}\MultiServerView.exe"; Description: "Start MultiServerView"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\MultiServerView.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: ShouldRelaunch
 
 [Code]
 function ShouldRelaunch: Boolean;
 begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
+function BuildNewPath(Param: string): string;
+var
+  Existing, Dir: string;
+begin
+  Dir := ExpandConstant('{app}');
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Existing) and (Trim(Existing) <> '') then
+    Result := Existing + ';' + Dir
+  else
+    Result := Dir;
 end;
 
 { true = the folder is not in the PATH of the user yet }

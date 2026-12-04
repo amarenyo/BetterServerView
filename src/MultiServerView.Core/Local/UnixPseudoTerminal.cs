@@ -110,9 +110,22 @@ internal sealed class UnixPseudoTerminal : IPseudoTerminal
 
     public void Resize(int columns, int rows)
     {
-        if (_master.IsClosed) return;
-        var size = new WindowSize { Rows = (ushort)rows, Columns = (ushort)columns };
-        ioctl((int)_master.DangerousGetHandle(), SetWindowSize, ref size);
+        var addedRef = false;
+        try
+        {
+            _master.DangerousAddRef(ref addedRef);
+            if (_master.IsClosed || _master.IsInvalid) return;
+            var size = new WindowSize { Rows = (ushort)rows, Columns = (ushort)columns };
+            ioctl((int)_master.DangerousGetHandle(), SetWindowSize, ref size);
+        }
+        catch (ObjectDisposedException)
+        {
+            // PTY was already closed concurrently
+        }
+        finally
+        {
+            if (addedRef) _master.DangerousRelease();
+        }
     }
 
     public void Dispose()

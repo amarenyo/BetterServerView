@@ -34,16 +34,32 @@ public sealed class WinRmClient : IDisposable
     private const string SignalTerminate = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate";
     private const string StateDone = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done";
 
+    private const int MaxOutputBytes = 4 * 1024 * 1024;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private readonly string _endpoint;
+    private volatile string _certificateProblem = "";
 
     /// <summary>The address of the endpoint: port 5985 is plain HTTP, everything else HTTPS.</summary>
-    public static string EndpointFor(string host, int port) => $"{(port == 5985 ? "http" : "https")}://{host}:{(port > 0 ? port : 5986)}/wsman";
+    public static string EndpointFor(string host, int port)
+    {
+        var trimmed = (host ?? "").Trim();
+        if (trimmed.Length == 0 || trimmed.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '/', '\\', '@', '?', '#' }) >= 0)
+            throw new ArgumentException("Invalid WinRM host address.");
+        var unbracketed = trimmed.Trim('[', ']');
+        var kind = Uri.CheckHostName(unbracketed);
+        if (kind == UriHostNameType.Unknown)
+            throw new ArgumentException("Invalid WinRM host address.");
+        var hostForUrl = kind == UriHostNameType.IPv6 ? $"[{unbracketed}]" : unbracketed;
+        var effectivePort = port > 0 ? port : 5986;
+        return $"{(effectivePort == 5985 ? "http" : "https")}://{hostForUrl}:{effectivePort}/wsman";
+    }
 
-    public WinRmClient(string host, int port, string username, string password)
+    public WinRmClient(string host, int port, string username, string password, Func<string, int, string, HostKeyTrust>? checkCertificate = null)
     {
         _endpoint = EndpointFor(host, port);
+        var effectivePort = port > 0 ? port : 5986;
+        var pinHost = (host ?? "").Trim().Trim('[', ']');
         var user = username;
         var domain = "";
         var slash = username.IndexOf('\\');
@@ -56,8 +72,20 @@ public sealed class WinRmClient : IDisposable
         {
             Credentials = new NetworkCredential(user, password, domain),
             PreAuthenticate = true,
-            // Windows servers use self-signed certificates for WinRM by default; the user trusts the address he typed.
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+            AllowAutoRedirect = false,
+            ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
+            {
+                if (cert == null) return false;
+                if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+                if (checkCertificate == null) return false;
+                var fingerprint = "SHA256:" + Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(cert.GetRawCertData())).TrimEnd('=');
+                if (checkCertificate("winrm/" + pinHost, effectivePort, fingerprint) == HostKeyTrust.Mismatch)
+                {
+                    _certificateProblem = $"The certificate of {pinHost} is different from the one saved earlier. Remove \"winrm/{pinHost}:{effectivePort}\" on the Known hosts page if you changed it on purpose.";
+                    return false;
+                }
+                return true;
+            }
         };
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(90) };
         _ownsHttp = true;
@@ -102,13 +130,17 @@ public sealed class WinRmClient : IDisposable
                     return new WinRmResult(stdout.ToString(), stderr.ToString(), -1, true);
                 }
                 ct.ThrowIfCancellationRequested();
-                var reply = await SendAsync(ActionReceive, shellId, "<rsp:Receive><rsp:DesiredStream CommandId=\"" + commandId + "\">stdout stderr</rsp:DesiredStream></rsp:Receive>", ct, allowOperationTimeout: true);
+                var reply = await SendAsync(ActionReceive, shellId, "<rsp:Receive><rsp:DesiredStream CommandId=\"" + Escape(commandId) + "\">stdout stderr</rsp:DesiredStream></rsp:Receive>", ct, allowOperationTimeout: true);
                 if (reply == null) continue; // nothing new within the wait time: ask again
                 foreach (var stream in reply.Descendants(XName.Get("Stream", NsShell)))
                 {
                     var bytes = Convert.FromBase64String(stream.Value.Trim());
-                    if ((string?)stream.Attribute("Name") == "stderr") stderrBytes.AddRange(bytes);
-                    else stdoutBytes.AddRange(bytes);
+                    var bucket = (string?)stream.Attribute("Name") == "stderr" ? stderrBytes : stdoutBytes;
+                    if (bucket.Count < MaxOutputBytes)
+                    {
+                        var take = Math.Min(bytes.Length, MaxOutputBytes - bucket.Count);
+                        for (var i = 0; i < take; i++) bucket.Add(bytes[i]);
+                    }
                 }
                 var state = reply.Descendants(XName.Get("CommandState", NsShell)).FirstOrDefault();
                 if (state != null && (string?)state.Attribute("State") == StateDone)
@@ -144,12 +176,23 @@ public sealed class WinRmClient : IDisposable
 
     // ------------------------------------------------------------------------------------------------ Protocol
 
+    private static string ValidateWsManId(string? id, string label)
+    {
+        var trimmed = (id ?? "").Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 128) throw new WinRmException($"Invalid {label} from server.");
+        foreach (var ch in trimmed)
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('-' or '_' or '{' or '}' or ':'))
+                throw new WinRmException($"Invalid {label} from server.");
+        return trimmed;
+    }
+
     private async Task<string> CreateShellAsync(CancellationToken ct)
     {
         var body = "<rsp:Shell><rsp:InputStreams>stdin</rsp:InputStreams><rsp:OutputStreams>stdout stderr</rsp:OutputStreams></rsp:Shell>";
         var reply = await SendAsync(ActionCreate, null, body, ct, options: "<w:OptionSet><w:Option Name=\"WINRS_NOPROFILE\">FALSE</w:Option><w:Option Name=\"WINRS_CODEPAGE\">65001</w:Option></w:OptionSet>");
-        return reply?.Descendants(XName.Get("ShellId", NsShell)).FirstOrDefault()?.Value
+        var raw = reply?.Descendants(XName.Get("ShellId", NsShell)).FirstOrDefault()?.Value
                ?? throw new WinRmException("The server did not open a shell.");
+        return ValidateWsManId(raw, "ShellId");
     }
 
     private async Task<string> StartCommandAsync(string shellId, string command, string[] arguments, CancellationToken ct)
@@ -158,12 +201,13 @@ public sealed class WinRmClient : IDisposable
         foreach (var argument in arguments) body.Append("<rsp:Arguments>").Append(Escape(argument)).Append("</rsp:Arguments>");
         body.Append("</rsp:CommandLine>");
         var reply = await SendAsync(ActionCommand, shellId, body.ToString(), ct, options: "<w:OptionSet><w:Option Name=\"WINRS_CONSOLEMODE_STDIN\">TRUE</w:Option><w:Option Name=\"WINRS_SKIP_CMD_SHELL\">FALSE</w:Option></w:OptionSet>");
-        return reply?.Descendants(XName.Get("CommandId", NsShell)).FirstOrDefault()?.Value
+        var raw = reply?.Descendants(XName.Get("CommandId", NsShell)).FirstOrDefault()?.Value
                ?? throw new WinRmException("The server did not start the command.");
+        return ValidateWsManId(raw, "CommandId");
     }
 
     private Task SignalAsync(string shellId, string commandId, CancellationToken ct) =>
-        SendAsync(ActionSignal, shellId, "<rsp:Signal CommandId=\"" + commandId + "\"><rsp:Code>" + SignalTerminate + "</rsp:Code></rsp:Signal>", ct);
+        SendAsync(ActionSignal, shellId, "<rsp:Signal CommandId=\"" + Escape(commandId) + "\"><rsp:Code>" + SignalTerminate + "</rsp:Code></rsp:Signal>", ct);
 
     private Task DeleteShellAsync(string shellId) => SendAsync(ActionDelete, shellId, "", CancellationToken.None);
 
@@ -178,7 +222,7 @@ public sealed class WinRmClient : IDisposable
     /// <summary>Sends one WS-Management message. Returns the body of the answer (null when a Receive ran into the wait time).</summary>
     private async Task<XElement?> SendAsync(string action, string? shellId, string body, CancellationToken ct, string options = "", bool allowOperationTimeout = false)
     {
-        var selector = shellId == null ? "" : "<w:SelectorSet><w:Selector Name=\"ShellId\">" + shellId + "</w:Selector></w:SelectorSet>";
+        var selector = shellId == null ? "" : "<w:SelectorSet><w:Selector Name=\"ShellId\">" + Escape(shellId) + "</w:Selector></w:SelectorSet>";
         var xml =
             "<env:Envelope xmlns:env=\"" + NsSoap + "\" xmlns:a=\"" + NsAddressing + "\" xmlns:w=\"" + NsWsman + "\" xmlns:rsp=\"" + NsShell + "\" xmlns:p=\"http://schemas.microsoft.com/wbem/wsman/1/wsman.xsd\">" +
             "<env:Header>" +
@@ -202,7 +246,7 @@ public sealed class WinRmClient : IDisposable
         }
         catch (HttpRequestException ex)
         {
-            throw new WinRmException(Describe(ex), ex);
+            throw new WinRmException(string.IsNullOrEmpty(_certificateProblem) ? Describe(ex) : _certificateProblem, ex);
         }
         catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
         {

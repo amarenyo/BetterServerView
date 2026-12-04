@@ -96,7 +96,7 @@ public static class UpdateChecker
         using var response = await http.GetAsync(checksumsUrl, ct);
         response.EnsureSuccessStatusCode();
         var finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? "";
-        if (!IsGitHubUrl(finalUrl, repository))
+        if (!IsGitHubDownloadUrl(finalUrl, repository))
             throw new InvalidOperationException("Checksum download redirected to an untrusted host.");
         var text = await response.Content.ReadAsStringAsync(ct);
         return ParseSha256Sum(text, fileName)
@@ -130,12 +130,21 @@ public static class UpdateChecker
         return version;
     }
 
-    /// <summary>Only downloads from GitHub (and optionally a specific repository's releases) are accepted.</summary>
+    /// <summary>Pre-redirect check: only HTTPS URLs under github.com/&lt;repository&gt;/releases/ are accepted.</summary>
     public static bool IsGitHubUrl(string url, string? repository = null)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) return false;
-        if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
-            return string.IsNullOrEmpty(repository) || uri.AbsolutePath.StartsWith($"/{repository}/releases/", StringComparison.OrdinalIgnoreCase);
-        return uri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        if (!uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)) return false;
+        var repo = string.IsNullOrWhiteSpace(repository) ? Repository : repository;
+        return uri.AbsolutePath.StartsWith($"/{repo}/releases/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Post-redirect check: allows the repository release URL or GitHub's dedicated release-asset CDN hosts.</summary>
+    public static bool IsGitHubDownloadUrl(string url, string? repository = null)
+    {
+        if (IsGitHubUrl(url, repository)) return true;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) return false;
+        return uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
+               || uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
     }
 }

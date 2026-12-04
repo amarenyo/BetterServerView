@@ -194,7 +194,8 @@ export function WebView({
               className="web-frame"
               src={frameUrl}
               title={server.name}
-              allow="clipboard-read; clipboard-write; fullscreen"
+              sandbox="allow-scripts allow-forms allow-same-origin allow-downloads allow-modals allow-popups"
+              allow="clipboard-write; fullscreen"
               onLoad={() => setStatus('connected')}
             />
           )}

@@ -10,7 +10,7 @@ namespace MultiServerView.Core.Windows;
 /// </summary>
 public sealed class WinRmTerminalSession : ITerminalSession
 {
-    private const string CwdMarker = "__MSVCWD__";
+    private readonly string _cwdMarker = "__MSVCWD_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)) + "__";
 
     private readonly WinRmClient _client;
     private readonly string _host;
@@ -26,10 +26,10 @@ public sealed class WinRmTerminalSession : ITerminalSession
     public event Action<string?>? Closed;
     public event Action<string>? Info;
 
-    public WinRmTerminalSession(string host, int port, string username, string password)
+    public WinRmTerminalSession(string host, int port, string username, string password, Func<string, int, string, HostKeyTrust>? checkCertificate = null)
     {
         _host = host;
-        _client = new WinRmClient(host, port, username, password);
+        _client = new WinRmClient(host, port, username, password, checkCertificate);
     }
 
     /// <summary>For tests.</summary>
@@ -127,14 +127,14 @@ public sealed class WinRmTerminalSession : ITerminalSession
         _busy = true;
         try
         {
-            var quotedCwd = _cwd.Replace("'", "''");
-            var script = $"Set-Location -LiteralPath '{quotedCwd}' -ErrorAction SilentlyContinue; try {{ {command}\n}} finally {{ Write-Output ('{CwdMarker}' + (Get-Location).Path) }}";
+            var cwdB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(_cwd));
+            var script = $"Set-Location -LiteralPath ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{cwdB64}'))) -ErrorAction SilentlyContinue; try {{ {command}\n}} finally {{ Write-Output ('{_cwdMarker}' + (Get-Location).Path) }}";
             var result = await _client.RunPowerShellAsync(script, TimeSpan.FromMinutes(10));
             var output = result.StdOut;
-            var marker = output.LastIndexOf(CwdMarker, StringComparison.Ordinal);
+            var marker = output.LastIndexOf(_cwdMarker, StringComparison.Ordinal);
             if (marker >= 0)
             {
-                _cwd = output[(marker + CwdMarker.Length)..].Trim();
+                _cwd = output[(marker + _cwdMarker.Length)..].Trim();
                 output = output[..marker];
             }
             Emit(ToTerminal(output));

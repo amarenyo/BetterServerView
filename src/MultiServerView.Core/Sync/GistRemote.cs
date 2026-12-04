@@ -84,9 +84,12 @@ public sealed class GistRemote : ISyncRemote
 
     private async Task<string> RawAsync(string url, CancellationToken ct)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.Host.Equals("gist.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
             throw new SyncException("Unexpected download address from GitHub.");
         using var response = await _http.GetAsync(uri, ct);
+        if (response.RequestMessage?.RequestUri is { } finalUri
+            && (finalUri.Scheme != Uri.UriSchemeHttps || !finalUri.Host.Equals("gist.githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+            throw new SyncException("Unexpected redirect address from GitHub.");
         Check(response);
         return await response.Content.ReadAsStringAsync(ct);
     }

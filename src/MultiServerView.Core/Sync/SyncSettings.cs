@@ -123,13 +123,27 @@ public sealed class SyncSettingsStore
                 Dirty = s.Dirty
             };
             var dir = Path.GetDirectoryName(_path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var tmp = _path + ".tmp";
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+                if (!OperatingSystem.IsWindows() && !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), StringComparison.Ordinal))
+                    try { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* best effort on non-owned dir */ }
+            }
+            var tmp = _path + ".tmp." + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
             var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(d, Json.Options));
-            var opts = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None };
+            var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            using (var fs = new FileStream(tmp, opts)) fs.Write(bytes);
-            File.Move(tmp, _path, overwrite: true);
+            try
+            {
+                using (var fs = new FileStream(tmp, opts)) fs.Write(bytes);
+                File.Move(tmp, _path, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(tmp); } catch { /* ignore cleanup failure */ }
+                throw;
+            }
         }
     }
 

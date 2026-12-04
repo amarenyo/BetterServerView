@@ -129,6 +129,17 @@ export function App() {
   const toggleTheme = () => setUiSettings({ themeMode: theme === 'light' ? 'dark' : 'light' });
   useEffect(() => onTheme(setThemeState), []);
 
+  // Never let dropping a local file or link navigate the app window away from the trusted UI.
+  useEffect(() => {
+    const prevent = (e: DragEvent) => e.preventDefault();
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
   // ---------------------------------------------------------------- Toasts
   const toast = useCallback((msg: string, kind: 'ok' | 'error' = 'ok') => {
     const id = Date.now() + Math.random();

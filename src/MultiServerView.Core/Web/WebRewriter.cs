@@ -74,17 +74,82 @@ public static class WebRewriter
     /// Linux, silently drops such a cookie on the proxy's plain http address, so signing in never works. This script runs before
     /// the page's own scripts and makes document.cookie treat cookies like <see cref="RewriteSetCookie"/> does.
     /// </summary>
+    public static string BuildCookieJs(string prefix)
+        => "(function(){var P=" + ScriptString(prefix) + CookieScriptBody + "})();";
+
     public static string BuildCookieScript(string prefix)
-        => "<script>(function(){var P=" + ScriptString(prefix) + CookieScriptBody + "})();</script>";
+        => "<script>" + BuildCookieJs(prefix) + "</script>";
 
     private const string CookieScriptBody = """
-;var D=Object.getOwnPropertyDescriptor(Document.prototype,'cookie');if(!D||!D.set||window.__msvCookies)return;window.__msvCookies=1;
+;try{if(document.currentScript)document.currentScript.remove();}catch(x){}
+var D=Object.getOwnPropertyDescriptor(Document.prototype,'cookie');if(!D||!D.set||window.__msvCookies)return;window.__msvCookies=1;
 Object.defineProperty(document,'cookie',{configurable:true,enumerable:true,
 get:function(){return String(D.get.call(document)).split('; ').filter(function(c){return c.indexOf(P)===0;}).map(function(c){return c.slice(P.length);}).join('; ');},
 set:function(value){var parts=String(value).split(';'),pair=parts.shift().trim();if(pair.indexOf('=')<0)return;
 var kept=parts.filter(function(a){var t=a.trim().toLowerCase(),n=t.split('=')[0].trim();return n!=='secure'&&n!=='domain'&&n!=='partitioned'&&!(n==='samesite'&&/none$/.test(t));});
 D.set.call(document,[P+pair].concat(kept).join(';'));}});
 """;
+
+    /// <summary>CSP hash token (<c>'sha256-...'</c>) for an inline script body.</summary>
+    public static string ScriptSha256(string scriptBody)
+        => "'sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(scriptBody))) + "'";
+
+    /// <summary>
+    /// Keeps the device's Content-Security-Policy intact while removing only directives that break framing over the loopback proxy
+    /// (<c>frame-ancestors</c>, <c>upgrade-insecure-requests</c>) and allowing our exact injected inline scripts by SHA-256 hash.
+    /// </summary>
+    public static string RewriteCsp(string csp, IReadOnlyList<string> scriptHashes)
+    {
+        if (string.IsNullOrWhiteSpace(csp)) return "";
+        var directives = new List<string>();
+        var hasScriptSrc = false;
+        var hasScriptSrcElem = false;
+        string? defaultSrcValue = null;
+        var hashSuffix = scriptHashes.Count > 0 ? " " + string.Join(" ", scriptHashes) : "";
+
+        foreach (var raw in csp.Split(';'))
+        {
+            var part = raw.Trim();
+            if (part.Length == 0) continue;
+            var space = part.IndexOfAny(new[] { ' ', '\t' });
+            var name = (space < 0 ? part : part[..space]).ToLowerInvariant();
+            if (name is "frame-ancestors" or "upgrade-insecure-requests") continue;
+            if (name == "script-src")
+            {
+                hasScriptSrc = true;
+                directives.Add(AppendScriptHashes(part, hashSuffix));
+            }
+            else if (name == "script-src-elem")
+            {
+                hasScriptSrcElem = true;
+                directives.Add(AppendScriptHashes(part, hashSuffix));
+            }
+            else
+            {
+                if (name == "default-src") defaultSrcValue = space < 0 ? "" : part[(space + 1)..].Trim();
+                directives.Add(part);
+            }
+        }
+
+        if (hashSuffix.Length > 0 && !hasScriptSrc && !hasScriptSrcElem && defaultSrcValue != null)
+        {
+            var baseSources = defaultSrcValue.Equals("'none'", StringComparison.OrdinalIgnoreCase) ? "" : defaultSrcValue;
+            directives.Add(("script-src " + baseSources + hashSuffix).Trim());
+        }
+
+        return string.Join("; ", directives);
+    }
+
+    private static string AppendScriptHashes(string directive, string hashSuffix)
+    {
+        if (hashSuffix.Length == 0) return directive;
+        var space = directive.IndexOfAny(new[] { ' ', '\t' });
+        if (space < 0) return directive + hashSuffix;
+        var name = directive[..space];
+        var rest = directive[(space + 1)..].Trim();
+        if (rest.Equals("'none'", StringComparison.OrdinalIgnoreCase)) return name + hashSuffix;
+        return directive + hashSuffix;
+    }
 
     /// <summary>JSON string literal that is safe inside an inline script element.</summary>
     public static string ScriptString(string value)
@@ -104,8 +169,9 @@ D.set.call(document,[P+pair].concat(kept).join(';'));}});
     public static string BuildAutoLoginJs(string username, string password, string onlyOrigin = "")
     {
         if (username.Length == 0 && password.Length == 0) return "";
+        var removeSelf = "try{if(document.currentScript)document.currentScript.remove();}catch(x){}";
         var guard = onlyOrigin.Length == 0 ? "" : "if(location.origin!==" + ScriptString(onlyOrigin) + ")return;if(window.__msvLogin)return;window.__msvLogin=1;";
-        return "(function(){" + guard + "var U=" + ScriptString(username) + ",P=" + ScriptString(password) + AutoLoginBody + "})();";
+        return "(function(){" + removeSelf + guard + "var U=" + ScriptString(username) + ",P=" + ScriptString(password) + AutoLoginBody + "})();";
     }
 
     private const string AutoLoginBody = """
@@ -114,11 +180,14 @@ function vis(e){if(!e||e.disabled)return false;var r=e.getBoundingClientRect();i
 function put(e,v){try{var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(e,v);}catch(x){e.value=v;}e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}
 function submitted(){try{return !!sessionStorage.getItem(K);}catch(x){return false;}}
 function mark(){try{sessionStorage.setItem(K,String(Date.now()));}catch(x){}}
+function sameOriginUrl(u){try{return new URL(u,document.baseURI).origin===location.origin;}catch(x){return false;}}
+function sameActionOrigin(f){if(!sameOriginUrl(document.baseURI))return false;if(!f)return true;var act=f.getAttribute('action');return !act||sameOriginUrl(act);}
 function fill(){
  var pws=[].slice.call(document.querySelectorAll('input[type=password]')).filter(vis);
  if(!pws.length)return false;
  if(pws.length!==1)return true;
  var p=pws[0];if(p.getAttribute('data-msv')==='1')return true;
+ if(!sameActionOrigin(p.form))return true;
  var scope=p.form||document;
  var u=null;[].slice.call(scope.querySelectorAll('input')).forEach(function(i){if(i!==p&&vis(i)&&/^(text|email|tel|)$/i.test(i.type)&&!i.readOnly&&(i.compareDocumentPosition(p)&4))u=i;});
  p.setAttribute('data-msv','1');
@@ -128,7 +197,9 @@ function fill(){
   mark();
   setTimeout(function(){
    var f=p.form,b=null;
+   if(!sameActionOrigin(f))return;
    if(f){b=f.querySelector('button[type=submit],input[type=submit]')||f.querySelector('button:not([type=button]):not([type=reset])');}
+   if(b&&b.hasAttribute('formaction')&&!sameOriginUrl(b.getAttribute('formaction')))return;
    if(b&&!b.disabled)b.click();
    else if(f&&f.requestSubmit)f.requestSubmit();
    else{var o={key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true};p.dispatchEvent(new KeyboardEvent('keydown',o));p.dispatchEvent(new KeyboardEvent('keyup',o));}

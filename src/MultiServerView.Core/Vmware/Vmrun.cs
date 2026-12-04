@@ -38,22 +38,41 @@ public sealed class Vmrun : IVmrun
         return ParseList(output);
     }
 
+    public static string ValidateVmxPath(string vmxPath)
+    {
+        if (string.IsNullOrWhiteSpace(vmxPath)) throw new ArgumentException("Invalid VMX path.");
+        var trimmed = vmxPath.Trim();
+        if (trimmed.StartsWith('-')
+            || trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\/", StringComparison.Ordinal) || trimmed.StartsWith(@"/\", StringComparison.Ordinal))
+            throw new ArgumentException("Invalid VMX path.");
+        if (!Path.IsPathFullyQualified(trimmed)) throw new ArgumentException("Invalid VMX path.");
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) && uri.IsUnc)
+            throw new ArgumentException("Network VMX paths are not allowed.");
+        var full = Path.GetFullPath(trimmed);
+        if (full.StartsWith(@"\\", StringComparison.Ordinal) || !full.EndsWith(".vmx", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Invalid VMX path.");
+        return full;
+    }
+
     public async Task<string?> GetGuestIpAsync(string vmxPath, CancellationToken ct = default)
     {
-        var (ok, output) = await RunAsync(new[] { "-T", "ws", "getGuestIPAddress", vmxPath }, TimeSpan.FromSeconds(8), ct);
+        var safe = ValidateVmxPath(vmxPath);
+        var (ok, output) = await RunAsync(new[] { "-T", "ws", "getGuestIPAddress", safe }, TimeSpan.FromSeconds(8), ct);
         return ok ? ParseIp(output) : null;
     }
 
     /// <summary>Power action of a VM: start, shutdown (graceful), stop (forced), reboot, suspend. Returns an error text or null.</summary>
     public async Task<string?> PowerAsync(string vmxPath, string action, CancellationToken ct = default)
     {
+        var safe = ValidateVmxPath(vmxPath);
         string[] args = action switch
         {
-            "start" => new[] { "-T", "ws", "start", vmxPath, "nogui" },
-            "shutdown" => new[] { "-T", "ws", "stop", vmxPath, "soft" },
-            "stop" => new[] { "-T", "ws", "stop", vmxPath, "hard" },
-            "reboot" => new[] { "-T", "ws", "reset", vmxPath, "soft" },
-            "suspend" => new[] { "-T", "ws", "suspend", vmxPath, "soft" },
+            "start" => new[] { "-T", "ws", "start", safe, "nogui" },
+            "shutdown" => new[] { "-T", "ws", "stop", safe, "soft" },
+            "stop" => new[] { "-T", "ws", "stop", safe, "hard" },
+            "reboot" => new[] { "-T", "ws", "reset", safe, "soft" },
+            "suspend" => new[] { "-T", "ws", "suspend", safe, "soft" },
             _ => throw new ArgumentException("Unknown power action: " + action)
         };
         var (ok, output) = await RunAsync(args, TimeSpan.FromSeconds(90), ct);

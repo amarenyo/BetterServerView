@@ -66,7 +66,7 @@ public sealed class SourceService
     private long _dirtyGen;
     private SourceStatus _status;
 
-    private static readonly HttpClient GistHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static readonly HttpClient GistHttp = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
 
     public SourceService(VaultStore store, SyncSettingsStore settings, Func<SyncSettings, SupabaseClient> clientFactory)
     {
@@ -304,13 +304,19 @@ public sealed class SourceService
                     SetStatus(SourceState.Ready);
                     return RefreshOutcome.Pulled;
                 }
-                catch (CryptographicException)
+                catch (VaultMismatchException)
                 {
-                    // the master password was changed on another device: take over the new vault and ask for the new password
+                    // the master password was changed on another device (different salt/iterations): take over the new vault and ask for the new password
                     _store.ReplaceWithBlob(remote.Blob);
                     Remember(cfg, remote.Version, dirty: false);
                     SetStatus(SourceState.Ready);
                     return RefreshOutcome.KeyChanged;
+                }
+                catch (CryptographicException)
+                {
+                    // Same vault salt/iterations, but GCM tag verification failed: blob is tampered or corrupted. Keep local vault untouched.
+                    SetStatus(SourceState.Error, "The synced vault at " + Label(cfg.Mode) + " could not be verified (corrupted or tampered). Your local copy was not changed.");
+                    return RefreshOutcome.Empty;
                 }
             }
 

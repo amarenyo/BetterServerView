@@ -81,8 +81,8 @@ public sealed class Bridge : IDisposable
             return result;
         }
         var tools = new McpAppTools(vault, ForMcp, tap => { lock (_eventTaps) _eventTaps.Add(tap); }, _screens,
-            () => _mcp.IsReadOnly, ws => _mcp.IsWorkspaceAllowed(ws), () => _mcp.IsWorkspaceLimited);
-        _mcp = new McpService(vault, CheckHost, Jumps, tools, history, () => emit(new { @event = "mcp.activity" }));
+            () => _mcp!.IsReadOnly, ws => _mcp!.IsWorkspaceAllowed(ws), () => _mcp!.IsWorkspaceLimited);
+        _mcp = new McpService(vault, CheckHost, Jumps, tools, history, () => emit(new { @event = "mcp.activity" }), tools.CloseAllTerminals);
         _mcp.Apply(settings.Current);
     }
 
@@ -161,22 +161,11 @@ public sealed class Bridge : IDisposable
             {
                 // Check the password first, then disconnect everything and clear.
                 _vault.VerifyPassword(Str(p, "password"));
-                CloseAllSessions();
-                foreach (var sid in _sftp.Keys.ToList()) CloseSftp(sid);
-                _platform.Browser?.CloseAll();
-        _web.Dispose();
-        _webExternal.Clear();
-        foreach (var tid in _tunnels.Keys.ToList()) CloseTunnel(tid);
-                _forwards.StopAll();
-                _mcp.InvalidateConnections();
+                CloseAllVaultSessions();
                 return _vault.Clear(Str(p, "password"));
             }
             case "vault.lock":
-                CloseAllSessions();
-                foreach (var sid in _sftp.Keys.ToList()) CloseSftp(sid);
-                foreach (var tid in _tunnels.Keys.ToList()) CloseTunnel(tid);
-                _forwards.StopAll();
-                _mcp.InvalidateConnections();
+                CloseAllVaultSessions();
                 _vault.Lock();
                 return null;
 
@@ -437,8 +426,9 @@ public sealed class Bridge : IDisposable
             }
             case "web.openExternal":
             {
-                // Only the local address of this very tab is opened (the web page itself is never handed to the system).
-                if (!_webExternal.TryGetValue(Str(p, "sessionId"), out var external)) throw new KeyNotFoundException("The web page is not open.");
+                // Issue a fresh, short-lived, single-use entry URL for this tab (never reuse a static token or pass a remote URL directly).
+                var external = _web.IssueExternalUrl(Str(p, "sessionId"))
+                               ?? throw new KeyNotFoundException("The web page is not open.");
                 using var launched = Process.Start(new ProcessStartInfo(external) { UseShellExecute = true });
                 return null;
             }
@@ -479,8 +469,9 @@ public sealed class Bridge : IDisposable
                 try
                 {
                     var effective = await TunnelFor(sessionId, server);
-                    var proxy = _rdpWeb ??= new RdpWebProxy();
-                    var url = proxy.Register(effective.Host, effective.Port > 0 ? effective.Port : 3389);
+                    var proxy = _rdpWeb ??= new RdpWebProxy(CheckHost);
+                    var rdpPort = server.Port > 0 ? server.Port : 3389;
+                    var url = proxy.Register(effective.Host, effective.Port > 0 ? effective.Port : 3389, server.Host, rdpPort);
                     var user = server.Username ?? "";
                     var domain = "";
                     var slash = user.IndexOf((char)92);
@@ -538,9 +529,9 @@ public sealed class Bridge : IDisposable
                 }
                 if (info?.SetupUrl == null || !UpdateChecker.IsGitHubUrl(info.SetupUrl, UpdateChecker.Repository)) throw new InvalidOperationException("No installer found for the new version. Download it from the releases page.");
                 if (!_platform.CanSelfUpdate) throw new InvalidOperationException("This copy cannot update itself. Download the new version from the releases page.");
-                string? expectedSha256 = null;
-                if (info.ChecksumsUrl != null && info.SetupName != null)
-                    expectedSha256 = await UpdateChecker.FetchExpectedSha256Async(_http, info.ChecksumsUrl, info.SetupName);
+                if (info.ChecksumsUrl == null || info.SetupName == null)
+                    throw new InvalidOperationException("This release does not publish SHA256SUMS.txt. Please download and verify the installer manually from the releases page.");
+                var expectedSha256 = await UpdateChecker.FetchExpectedSha256Async(_http, info.ChecksumsUrl, info.SetupName);
                 await _platform.InstallUpdateAsync(info.SetupUrl, info.Version, expectedSha256);
                 return null;
             }
@@ -1126,7 +1117,7 @@ public sealed class Bridge : IDisposable
             Protocol.Serial => new SerialTerminalSession(server.Host, server.Port),
             Protocol.Winrm => server.Password.Length == 0 || server.Username.Length == 0
                 ? throw new InvalidOperationException("WinRM needs a user name and a saved password for this host (edit the host).")
-                : new MultiServerView.Core.Windows.WinRmTerminalSession(server.Host, server.Port, server.Username, server.Password),
+                : new MultiServerView.Core.Windows.WinRmTerminalSession(server.Host, server.Port, server.Username, server.Password, CheckHost),
             _ => new SshTerminalSession(server, key, CheckHost, Jumps)
         };
         var pump = new SshPump(session, chunk => _emit(new { @event = "ssh.data", sessionId, data = Convert.ToBase64String(chunk) }));
@@ -1277,21 +1268,65 @@ public sealed class Bridge : IDisposable
         var keysSkipped = 0;
         if (result.KeyFiles != null)
         {
+            const long maxKeyBytes = 64 * 1024;
             var byFile = new Dictionary<string, KeyEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var s in fresh)
             {
                 if (!result.KeyFiles.TryGetValue(s.Id, out var file)) continue;
                 try
                 {
-                    var path = Environment.ExpandEnvironmentVariables(file.StartsWith("~") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), file[1..].TrimStart('/', (char)92)) : file);
+                    var raw = (file ?? "").Trim();
+                    if (raw.Length == 0
+                        || raw.StartsWith(@"\\", StringComparison.Ordinal) || raw.StartsWith("//", StringComparison.Ordinal)
+                        || raw.StartsWith(@"\/", StringComparison.Ordinal) || raw.StartsWith(@"/\", StringComparison.Ordinal)
+                        || raw.StartsWith(@"\\?\", StringComparison.Ordinal) || raw.StartsWith(@"\\.\", StringComparison.Ordinal))
+                    {
+                        keysSkipped++;
+                        continue;
+                    }
+                    var expanded = raw.StartsWith("~/", StringComparison.Ordinal) || raw.StartsWith(@"~\", StringComparison.Ordinal)
+                        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), raw[2..])
+                        : raw;
+                    if (Uri.TryCreate(expanded, UriKind.Absolute, out var uri) && uri.IsUnc)
+                    {
+                        keysSkipped++;
+                        continue;
+                    }
+                    var path = Path.GetFullPath(expanded);
                     if (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
+                    {
+                        keysSkipped++;
+                        continue;
+                    }
+                    var fi = new FileInfo(path);
+                    var canonical = PathSafety.Canonicalize(path);
+                    if (!fi.Exists || fi.LinkTarget != null || (fi.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) != 0
+                        || (!OperatingSystem.IsWindows() && (path.StartsWith("/dev/", StringComparison.Ordinal) || canonical.StartsWith("/dev/", StringComparison.Ordinal)
+                            || path.StartsWith("/proc/", StringComparison.Ordinal) || canonical.StartsWith("/proc/", StringComparison.Ordinal)))
+                        || fi.Length > maxKeyBytes)
                     {
                         keysSkipped++;
                         continue;
                     }
                     if (!byFile.TryGetValue(path, out var key))
                     {
-                        var text = File.ReadAllText(path);
+                        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        if (!fs.CanSeek || fs.Length > maxKeyBytes)
+                        {
+                            keysSkipped++;
+                            continue;
+                        }
+                        var buf = new byte[maxKeyBytes + 1];
+                        var total = 0;
+                        int read;
+                        while (total < buf.Length && (read = fs.Read(buf, total, buf.Length - total)) > 0)
+                            total += read;
+                        if (total > maxKeyBytes)
+                        {
+                            keysSkipped++;
+                            continue;
+                        }
+                        var text = System.Text.Encoding.UTF8.GetString(buf, 0, total);
                         var kind = KeyTools.Inspect(text, "");
                         key = _vault.UpsertKey(new KeyEntry { Name = Path.GetFileName(path), PrivateKey = text, Kind = kind });
                         byFile[path] = key;
@@ -1337,35 +1372,76 @@ public sealed class Bridge : IDisposable
 
     private readonly ConcurrentDictionary<string, List<ExternalEdit>> _external = new();
 
-    /// <summary>
-    /// Downloads the file to a temp folder, opens it with the program Windows associates with it and uploads it again
-    /// every time it is saved. The session event "sftp.externalSaved" tells the UI.
-    /// </summary>
-    /// <summary>A new, empty temporary folder for files dragged out of the window; folders of earlier drags older than a day are removed.</summary>
-    private static string DragFolder()
+    private static string PrivateTempRoot()
     {
-        var root = Path.Combine(Path.GetTempPath(), "MultiServerView", "drag");
+        string root;
+        if (OperatingSystem.IsWindows())
+        {
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MultiServerView", "tmp");
+        }
+        else
+        {
+            var runtime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+            root = !string.IsNullOrWhiteSpace(runtime) && Directory.Exists(runtime)
+                ? Path.Combine(runtime, "MultiServerView")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "MultiServerView", "tmp");
+        }
+        EnsurePrivateDir(root);
+        return root;
+    }
+
+    private static void EnsurePrivateDir(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        if (!OperatingSystem.IsWindows())
+            try { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            catch (IOException) { /* best effort */ }
+    }
+
+    private static void CleanupDragFolders()
+    {
         try
         {
+            var root = Path.Combine(PrivateTempRoot(), "drag");
             if (Directory.Exists(root))
                 foreach (var old in Directory.EnumerateDirectories(root))
-                    if (Directory.GetCreationTimeUtc(old) < DateTime.UtcNow.AddDays(-1))
-                        try { Directory.Delete(old, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* still in use */ }
+                    try { Directory.Delete(old, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* still in use */ }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* best effort */ }
+    }
+
+    /// <summary>A new, empty private temporary folder for files dragged out of the window; folders of earlier drags older than a day are removed.</summary>
+    private static string DragFolder()
+    {
+        var root = Path.Combine(PrivateTempRoot(), "drag");
+        EnsurePrivateDir(root);
+        try
+        {
+            foreach (var old in Directory.EnumerateDirectories(root))
+                if (Directory.GetCreationTimeUtc(old) < DateTime.UtcNow.AddDays(-1))
+                    try { Directory.Delete(old, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* still in use */ }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* cleaning up is optional */ }
-        var dir = Path.Combine(root, Guid.NewGuid().ToString("N")[..12]);
-        Directory.CreateDirectory(dir);
+        var dir = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        EnsurePrivateDir(dir);
         return dir;
     }
 
+    /// <summary>
+    /// Downloads the file to a private temp folder, opens it with the program associated with it and uploads it again
+    /// every time it is saved. The session event "sftp.externalSaved" tells the UI.
+    /// </summary>
     private async Task OpenExternalAsync(string sessionId, SftpSession session, string remotePath)
     {
         var name = remotePath.TrimEnd('/').Split('/').Last();
-        if (SftpSession.IsBlockedExternalExtension(name))
-            throw new InvalidOperationException($"For security reasons, \"{Path.GetExtension(name)}\" files cannot be opened with a local program. Use the built-in editor or download the file instead.");
-        var dir = Path.Combine(Path.GetTempPath(), "msv-edit", Guid.NewGuid().ToString("N"));
+        var editRoot = Path.Combine(PrivateTempRoot(), "edit");
+        EnsurePrivateDir(editRoot);
+        var dir = Path.Combine(editRoot, Guid.NewGuid().ToString("N"));
         var local = SftpSession.SafeLocalChildPath(dir, name);
-        Directory.CreateDirectory(dir);
+        // Check extension against the post-normalization local path so trailing dots/spaces cannot bypass the denylist.
+        if (SftpSession.IsBlockedExternalExtension(Path.GetFileName(local)) || SftpSession.IsBlockedExternalExtension(name))
+            throw new InvalidOperationException($"For security reasons, \"{Path.GetExtension(local)}\" files cannot be opened with a local program. Use the built-in editor or download the file instead.");
+        EnsurePrivateDir(dir);
         await session.DownloadAsync(remotePath, dir, _ => { }, CancellationToken.None);
         if (!File.Exists(local)) throw new InvalidOperationException("Only files can be opened with a local program.");
         var remoteDir = SftpSession.ParentOf(remotePath);
@@ -1499,12 +1575,13 @@ public sealed class Bridge : IDisposable
         {
             try
             {
-                var isRunning = vmrun != null ? running.Contains(VmwareImporter.Ref(path)) : Directory.Exists(path + ".lck");
-                list.Add(VmwareLibrary.FromVmx(path, File.ReadAllText(path), isRunning, leases));
+                var safe = Vmrun.ValidateVmxPath(path);
+                var isRunning = vmrun != null ? running.Contains(VmwareImporter.Ref(safe)) : Directory.Exists(safe + ".lck");
+                list.Add(VmwareLibrary.FromVmx(safe, File.ReadAllText(safe), isRunning, leases));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                // skip unreadable VM
+                // skip unreadable or invalid VM path
             }
         }
         return list;
@@ -1625,15 +1702,28 @@ public sealed class Bridge : IDisposable
         };
     }
 
-    /// <summary>The vault file was replaced (and is locked): close everything that used the old content.</summary>
-    private void CloseEverythingForReplacedVault()
+    /// <summary>Closes every active session, proxy, tunnel, browser tab, RDP control, forward, transfer, MCP connection, and drag temp folder.</summary>
+    private void CloseAllVaultSessions()
     {
+        foreach (var t in _transfers.Values)
+            try { t.Cancel(); } catch (ObjectDisposedException) { /* already completed */ }
         CloseAllSessions();
         foreach (var sid in _sftp.Keys.ToList()) CloseSftp(sid);
+        _webOpening.Clear();
+        _platform.Browser?.CloseAll();
+        _web.CloseAll();
+        _webExternal.Clear();
+        _rdp.CloseAll();
+        _rdpWeb?.CloseAll();
+        _vncProxy.CloseAll();
         foreach (var tid in _tunnels.Keys.ToList()) CloseTunnel(tid);
         _forwards.StopAll();
         _mcp.InvalidateConnections();
+        CleanupDragFolders();
     }
+
+    /// <summary>The vault file was replaced (and is locked): close everything that used the old content.</summary>
+    private void CloseEverythingForReplacedVault() => CloseAllVaultSessions();
 
     private static Rectangle Bounds(JsonElement p) =>
         new(Int(p, "x", 0), Int(p, "y", 0), Math.Max(Int(p, "w", 640), 1), Math.Max(Int(p, "h", 480), 1));
@@ -1677,10 +1767,7 @@ public sealed class Bridge : IDisposable
         _auto.Dispose();
         _mcp.Dispose();
         _forwards.Dispose();
-        foreach (var id in _tunnels.Keys.ToList()) CloseTunnel(id);
-        foreach (var t in _transfers.Values) t.Cancel();
-        foreach (var id in _sftp.Keys.ToList()) CloseSftp(id);
-        CloseAllSessions();
+        CloseAllVaultSessions();
         _vncProxy.Dispose();
         _web.Dispose();
         _rdpWeb?.Dispose();

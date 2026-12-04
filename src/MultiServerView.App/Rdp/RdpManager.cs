@@ -48,23 +48,38 @@ internal sealed class RdpManager : IRdpController, IDisposable
         public System.Windows.Forms.Timer? ResizeTimer { get; set; }
     }
 
+    private volatile bool _disposed;
+
+    private void OnUi(Action action)
+    {
+        if (_disposed || _owner.IsDisposed || !_owner.IsHandleCreated) return;
+        if (_owner.InvokeRequired) _owner.Invoke(action);
+        else action();
+    }
+
     // ------------------------------------------------------------------ IRdpController (thread-safe)
 
     public void Open(string sessionId, ServerEntry server, Rectangle bounds) =>
-        _owner.Invoke(new Action(() => OpenCore(sessionId, server, bounds)));
+        OnUi(() => OpenCore(sessionId, server, bounds));
 
     public void Layout(string sessionId, Rectangle bounds, bool visible) =>
-        _owner.Invoke(new Action(() => LayoutCore(sessionId, bounds, visible)));
+        OnUi(() => LayoutCore(sessionId, bounds, visible));
 
     public void Close(string sessionId) =>
-        _owner.Invoke(new Action(() => CloseCore(sessionId)));
+        OnUi(() => CloseCore(sessionId));
+
+    public void CloseAll() =>
+        OnUi(() =>
+        {
+            foreach (var id in _sessions.Keys.ToList()) CloseCore(id);
+        });
 
     public void SetSuspended(bool suspended) =>
-        _owner.Invoke(new Action(() =>
+        OnUi(() =>
         {
             _suspended = suspended;
             foreach (var s in _sessions.Values) s.Host.Visible = s.WantVisible && !_suspended;
-        }));
+        });
 
     // ------------------------------------------------------------------ UI-Thread
 
@@ -246,6 +261,7 @@ internal sealed class RdpManager : IRdpController, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _poll.Stop();
         _poll.Dispose();
         // Do not disconnect cleanly on exit: Disconnect() can block on a session that is still connecting.
