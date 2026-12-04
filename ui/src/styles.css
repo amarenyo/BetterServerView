@@ -2990,3 +2990,37 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; user-select:
 .split-drop-half.right { left: calc(50% + 4px); }
 .split-drop-half span, .split-drop-note { padding: 8px 14px; border-radius: 8px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 600; box-shadow: 0 8px 22px rgb(0 0 0 / 0.3); }
 .split-drop-note { position: absolute; top: 40%; left: 50%; transform: translateX(-50%); white-space: nowrap; }
+
+/* ---------------------------------------------------------------- Session recording */
+.btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.rec-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  opacity: 0.7;
+}
+.rec-button.on {
+  color: #ef4444;
+}
+.rec-button.on .rec-dot {
+  background: #ef4444;
+  border-color: #ef4444;
+  opacity: 1;
+  animation: rec-blink 1.2s ease-in-out infinite;
+}
+@keyframes rec-blink {
+  50% {
+    opacity: 0.35;
+  }
+}

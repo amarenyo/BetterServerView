@@ -129,6 +129,10 @@ export interface BrowseResult {
 export interface HostSettings {
   sshKeepAliveSeconds: number;
   sshConnectTimeoutSeconds: number;
+  /** Write every terminal session into a text file. */
+  recordSessions: boolean;
+  /** Empty = Documents/MultiServerView/Recordings. */
+  recordFolder: string;
   rdpColorDepth: number;
   rdpClipboard: boolean;
   rdpDrives: boolean;

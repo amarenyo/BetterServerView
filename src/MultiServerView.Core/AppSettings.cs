@@ -16,6 +16,12 @@ public sealed class AppSettings
     /// <summary>How long to wait for the connection to be established.</summary>
     public int SshConnectTimeoutSeconds { get; set; } = 15;
 
+    /// <summary>Every terminal session (SSH, Telnet, serial, local shell) is written into a text file.</summary>
+    public bool RecordSessions { get; set; }
+
+    /// <summary>Folder for the recordings; empty = Documents/MultiServerView/Recordings.</summary>
+    public string RecordFolder { get; set; } = "";
+
     /// <summary>16, 24 or 32 bit.</summary>
     public int RdpColorDepth { get; set; } = 32;
 
@@ -60,6 +66,7 @@ public sealed class AppSettings
             .ToList();
         SshKeepAliveSeconds = Math.Clamp(SshKeepAliveSeconds, 0, 600);
         SshConnectTimeoutSeconds = Math.Clamp(SshConnectTimeoutSeconds, 3, 120);
+        RecordFolder = (RecordFolder ?? "").Trim();
         if (RdpColorDepth is not (16 or 24 or 32)) RdpColorDepth = 32;
     }
 }
@@ -100,6 +107,8 @@ public sealed class AppSettingsStore
     {
         public int SshKeepAliveSeconds { get; set; } = 30;
         public int SshConnectTimeoutSeconds { get; set; } = 15;
+        public bool RecordSessions { get; set; }
+        public string RecordFolder { get; set; } = "";
         public int RdpColorDepth { get; set; } = 32;
         public bool RdpClipboard { get; set; } = true;
         public bool RdpDrives { get; set; }
@@ -138,6 +147,8 @@ public sealed class AppSettingsStore
                 {
                     SshKeepAliveSeconds = d.SshKeepAliveSeconds,
                     SshConnectTimeoutSeconds = d.SshConnectTimeoutSeconds,
+                    RecordSessions = d.RecordSessions,
+                    RecordFolder = d.RecordFolder ?? "",
                     RdpColorDepth = d.RdpColorDepth,
                     RdpClipboard = d.RdpClipboard,
                     RdpDrives = d.RdpDrives,
@@ -173,6 +184,8 @@ public sealed class AppSettingsStore
         {
             SshKeepAliveSeconds = settings.SshKeepAliveSeconds,
             SshConnectTimeoutSeconds = settings.SshConnectTimeoutSeconds,
+            RecordSessions = settings.RecordSessions,
+            RecordFolder = settings.RecordFolder,
             RdpColorDepth = settings.RdpColorDepth,
             RdpClipboard = settings.RdpClipboard,
             RdpDrives = settings.RdpDrives,

@@ -77,6 +77,10 @@ export function TerminalView({
   const [status, setStatusState] = useState<SessionStatus>('connecting');
   // "The terminal does not react": typed keys, but nothing comes back (dead key stuck, focus lost, connection gone)
   const [stuck, setStuck] = useState(false);
+  /** Path of the file this terminal is written into, or null. */
+  const [recording, setRecording] = useState<string | null>(null);
+  const recordingRef = useRef<string | null>(null);
+  recordingRef.current = recording;
   const lastDataRef = useRef(Date.now());
   const keysSinceDataRef = useRef(0);
   const stuckTimerRef = useRef(0);
@@ -242,6 +246,15 @@ export function TerminalView({
         setStatus('closed');
         resetModes(term);
         term.writeln(`\r\n\x1b[33m● Disconnected${e.reason ? ` (${e.reason})` : ''}. Press Enter to reconnect.\x1b[0m`);
+        if (recordingRef.current) {
+          term.writeln(`\x1b[2m● Recording saved: ${recordingRef.current}\x1b[0m`);
+          setRecording(null);
+        }
+      }
+      else if (e.event === 'ssh.recording') {
+        setRecording(e.path);
+        if (e.path) term.writeln(`\r\n\x1b[2m● Recording to ${e.path}\x1b[0m`);
+        else if (e.saved) term.writeln(`\r\n\x1b[2m● Recording saved: ${e.saved}\x1b[0m`);
       }
     });
 
@@ -464,6 +477,15 @@ export function TerminalView({
             onManage={onManageSnippets}
           />
           <AppearanceMenu />
+          <button
+            className={'ghost rec-button' + (recording ? ' on' : '')}
+            title={recording ? `Recording to ${recording} - click to stop` : 'Record this session into a text file'}
+            onClick={() => void api.sshRecord(tabId, !recording).catch((err: Error) => termRef.current?.writeln(`\r\n\x1b[31m✖ ${err.message}\x1b[0m`))}
+            disabled={status !== 'connected'}
+          >
+            <i className="rec-dot" />
+            {recording ? 'Stop' : 'Rec'}
+          </button>
           <button className="ghost" title="Terminal does not react? Resets the keyboard input and checks the connection" onClick={() => void fixInput()} disabled={status !== 'connected'}>
             Fix input
           </button>

@@ -44,6 +44,8 @@ export type HostEvent =
   | { event: 'ssh.data'; sessionId: string; data: string }
   | { event: 'ssh.closed'; sessionId: string; reason: string | null }
   | { event: 'ssh.info'; sessionId: string; message: string }
+  /** A recording of the terminal started (path) or stopped (path null, saved = the finished file). */
+  | { event: 'ssh.recording'; sessionId: string; path: string | null; saved: string | null }
   | { event: 'rdp.status'; sessionId: string; state: 'connecting' | 'connected' | 'disconnected'; message: string }
   | { event: 'web.status'; sessionId: string; state: '' | 'connecting' | 'connected' | 'error'; message: string; url: string; canGoBack: boolean; canGoForward: boolean }
   | { event: 'source.status'; kind: string; state: 'local' | 'ready' | 'pending' | 'conflict' | 'error'; message: string; lastSaved?: string | null }
@@ -204,7 +206,7 @@ function loadMock(): MockState {
     snippets: [],
     forwards: [],
     history: [],
-    settings: { sshKeepAliveSeconds: 30, sshConnectTimeoutSeconds: 15, rdpColorDepth: 32, rdpClipboard: true, rdpDrives: false, rdpDynamicResize: true, rdpWarnOnCertificate: false, mcpEnabled: false, mcpPort: 7676, mcpToken: '', mcpReadOnly: false, mcpAllowedWorkspaces: [] },
+    settings: { sshKeepAliveSeconds: 30, sshConnectTimeoutSeconds: 15, recordSessions: false, recordFolder: '', rdpColorDepth: 32, rdpClipboard: true, rdpDrives: false, rdpDynamicResize: true, rdpWarnOnCertificate: false, mcpEnabled: false, mcpPort: 7676, mcpToken: '', mcpReadOnly: false, mcpAllowedWorkspaces: [] },
     source: { configured: false, mode: 'local', folder: '', url: '', anonKey: '', email: '', hasPassword: false, lastSaved: null },
   };
 }
@@ -510,6 +512,15 @@ async function callMock(method: string, params: any): Promise<unknown> {
     case 'ssh.close':
       mockShells.delete(params.sessionId);
       return null;
+    case 'ssh.record': {
+      const path = params.on ? 'C:\\Users\\demo\\Documents\\MultiServerView\\Recordings\\demo.log' : null;
+      setTimeout(() => dispatch({ event: 'ssh.recording', sessionId: params.sessionId, path, saved: path ? null : 'C:\\Users\\demo\\Documents\\MultiServerView\\Recordings\\demo.log' }), 0);
+      return { path };
+    }
+    case 'ssh.showRecordFolder':
+      return null;
+    case 'ssh.recordFolder':
+      return { path: 'C:\\Users\\demo\\Documents\\MultiServerView\\Recordings' };
 
     case 'hosts.reachability':
       // demo data: most hosts answer
@@ -1090,6 +1101,12 @@ export const api = {
   serialPorts: () => call<string[]>('serial.ports'),
   hostsDetectOs: (ids: string[]) => call<{ id: string; os: string; error: string }[]>('hosts.detectOs', { ids }),
   sshPing: (sessionId: string) => call<boolean>('ssh.ping', { sessionId }),
+  /** Starts (on) or stops writing the terminal into a text file. */
+  sshRecord: (sessionId: string, on: boolean) => call<{ path: string | null }>('ssh.record', { sessionId, on }),
+  /** The folder recordings go to (the default one if none is set). */
+  sshRecordFolder: () => call<{ path: string }>('ssh.recordFolder'),
+  /** Creates the recordings folder if needed and shows it in the file manager. */
+  sshShowRecordFolder: () => call<void>('ssh.showRecordFolder'),
   mcpStatus: () => call<{ running: boolean; error: string | null }>('mcp.status'),
   mcpScreenReply: (requestId: string, ok: boolean, result?: unknown, error?: string) => call<void>('mcp.screenReply', { requestId, ok, result, error }),
   mcpConfigure: (client: string, action: 'status' | 'add' | 'remove', workspace?: string) =>

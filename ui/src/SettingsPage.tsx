@@ -80,6 +80,10 @@ export function SettingsPage({ onLock, onCleared, toast }: { onLock: () => void;
   const ui = useUi();
   const term = useTerm();
   const [host, setHost] = useState<HostSettings | null>(null);
+  const [recordDefault, setRecordDefault] = useState('');
+  useEffect(() => {
+    void api.sshRecordFolder().then((r) => setRecordDefault(r.path)).catch(() => undefined);
+  }, []);
   const [saved, setSaved] = useState(false);
   const [info, setInfo] = useState<{ path: string; version: string } | null>(null);
   const [pwModal, setPwModal] = useState(false);
@@ -250,6 +254,41 @@ export function SettingsPage({ onLock, onCleared, toast }: { onLock: () => void;
               <div className="num-field">
                 <input type="number" min={3} max={120} value={host.sshConnectTimeoutSeconds} onChange={(e) => updateHost({ sshConnectTimeoutSeconds: Number(e.target.value) })} />
                 <span className="muted small">seconds</span>
+              </div>
+            </Row>
+          </>
+        )}
+      </Card>
+
+      <Card title="Session recording" subtitle="Writes what a terminal shows into a text file (without colours). Typed passwords are not in it, but everything the server prints is.">
+        {!host ? (
+          <div className="muted pad-sm">Loading…</div>
+        ) : (
+          <>
+            <Row title="Record every terminal session" hint="SSH, Telnet, serial and local shells. Single sessions can also be recorded with the Rec button of the terminal.">
+              <Switch checked={host.recordSessions} onChange={(v) => updateHost({ recordSessions: v })} label="Record every terminal session" />
+            </Row>
+            <Row title="Folder" hint={host.recordFolder ? host.recordFolder : `Default: ${recordDefault}`}>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api
+                      .pickFolder('Folder for session recordings')
+                      .then((r) => r.path && updateHost({ recordFolder: r.path }))
+                      .catch(() => undefined)
+                  }
+                >
+                  Choose…
+                </button>
+                {host.recordFolder && (
+                  <button type="button" className="ghost" onClick={() => updateHost({ recordFolder: '' })}>
+                    Default
+                  </button>
+                )}
+                <button type="button" className="ghost" onClick={() => void api.sshShowRecordFolder().catch(() => undefined)}>
+                  Open
+                </button>
               </div>
             </Row>
           </>

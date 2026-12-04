@@ -341,6 +341,25 @@ public sealed class Bridge : IDisposable
             case "ssh.close":
                 CloseSsh(Str(p, "sessionId"));
                 return null;
+            case "ssh.record":
+            {
+                // start or stop writing this terminal into a text file
+                var sessionId = Str(p, "sessionId");
+                if (!_ssh.TryGetValue(sessionId, out var pump)) throw new InvalidOperationException("The terminal is not connected.");
+                if (Bool(p, "on")) return new { path = StartRecording(sessionId, pump) };
+                var path = pump.StopRecording();
+                _emit(new { @event = "ssh.recording", sessionId, path = (string?)null, saved = path });
+                return new { path = (string?)null };
+            }
+            case "ssh.showRecordFolder":
+            {
+                var folder = string.IsNullOrWhiteSpace(_settings.Current.RecordFolder) ? TerminalRecorder.DefaultFolder() : _settings.Current.RecordFolder;
+                Directory.CreateDirectory(folder);
+                _platform.RevealInFileManager(folder);
+                return null;
+            }
+            case "ssh.recordFolder":
+                return new { path = string.IsNullOrWhiteSpace(_settings.Current.RecordFolder) ? TerminalRecorder.DefaultFolder() : _settings.Current.RecordFolder };
             case "ssh.ping":
             {
                 // Does the connection still answer? A tiny command on a second channel of the same connection.
@@ -1121,6 +1140,7 @@ public sealed class Bridge : IDisposable
             _ => new SshTerminalSession(server, key, CheckHost, Jumps)
         };
         var pump = new SshPump(session, chunk => _emit(new { @event = "ssh.data", sessionId, data = Convert.ToBase64String(chunk) }));
+        pump.Name = server.Name;
         session.Info += message => _emit(new { @event = "ssh.info", sessionId, message });
         session.Closed += reason =>
         {
@@ -1141,6 +1161,7 @@ public sealed class Bridge : IDisposable
         {
             await session.ConnectAsync(cols, rows);
             saveCredentials?.Invoke();
+            if (_settings.Current.RecordSessions) TryStartRecording(sessionId, pump, server.Name);
         }
         catch (Exception ex)
         {
@@ -1168,6 +1189,7 @@ public sealed class Bridge : IDisposable
         CloseSsh(sessionId); // reconnect with the same id
         var session = new LocalTerminalSession(LocalShells.Find(shellId));
         var pump = new SshPump(session, chunk => _emit(new { @event = "ssh.data", sessionId, data = Convert.ToBase64String(chunk) }));
+        pump.Name = LocalShells.Find(shellId).Name;
         session.Closed += reason =>
         {
             pump.Flush();
@@ -1179,12 +1201,32 @@ public sealed class Bridge : IDisposable
         try
         {
             await session.ConnectAsync(cols, rows);
+            if (_settings.Current.RecordSessions) TryStartRecording(sessionId, pump, LocalShells.Find(shellId).Name);
         }
         catch
         {
             _ssh.TryRemove(new KeyValuePair<string, SshPump>(sessionId, pump));
             pump.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Starts writing the terminal into a file and tells the tab. Returns the path.</summary>
+    private string StartRecording(string sessionId, SshPump pump, string? name = null)
+    {
+        var path = pump.StartRecording(_settings.Current.RecordFolder, name ?? pump.Name);
+        _emit(new { @event = "ssh.recording", sessionId, path, saved = (string?)null });
+        return path;
+    }
+
+    /// <summary>The automatic recording must never stop a connection: a problem with the folder is only shown in the terminal.</summary>
+    private void TryStartRecording(string sessionId, SshPump pump, string name)
+    {
+        pump.Name = name;
+        try { StartRecording(sessionId, pump, name); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _emit(new { @event = "ssh.info", sessionId, message = "The session could not be recorded: " + ex.Message });
         }
     }
 
@@ -1211,6 +1253,35 @@ public sealed class Bridge : IDisposable
 
         public ITerminalSession Session { get; }
 
+        /// <summary>Name of the host or shell (for the file name of a recording).</summary>
+        public string Name { get; set; } = "session";
+
+        private TerminalRecorder? _recorder;
+
+        public string StartRecording(string folder, string name)
+        {
+            lock (_gate)
+            {
+                if (_disposed) throw new InvalidOperationException("The terminal is closed.");
+                if (_recorder != null) return _recorder.FilePath;
+                _recorder = TerminalRecorder.Start(folder, name, DateTime.Now);
+                return _recorder.FilePath;
+            }
+        }
+
+        /// <summary>Stops the recording; returns the path of the finished file (or null).</summary>
+        public string? StopRecording()
+        {
+            TerminalRecorder? rec;
+            lock (_gate)
+            {
+                rec = _recorder;
+                _recorder = null;
+            }
+            rec?.Dispose();
+            return rec?.FilePath;
+        }
+
         public SshPump(ITerminalSession session, Action<byte[]> send)
         {
             Session = session;
@@ -1223,6 +1294,7 @@ public sealed class Bridge : IDisposable
             lock (_gate)
             {
                 if (_disposed) return;
+                _recorder?.Write(data);
                 _buffer.Write(data, 0, data.Length);
                 if (_scheduled) return;
                 _scheduled = true;
@@ -1245,6 +1317,7 @@ public sealed class Bridge : IDisposable
         public void Dispose()
         {
             lock (_gate) _disposed = true;
+            StopRecording();
             Session.Dispose();
         }
     }
