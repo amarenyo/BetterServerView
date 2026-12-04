@@ -86,8 +86,11 @@ internal sealed class BrowserManager : IBrowserController, IDisposable
         foreach (var s in _sessions.Values) s.View.Visible = s.WantVisible && !_suspended;
     });
 
+    private volatile bool _disposed;
+
     public void Dispose()
     {
+        _disposed = true;
         foreach (var id in _sessions.Keys.ToList()) CloseCore(id);
     }
 
@@ -95,7 +98,7 @@ internal sealed class BrowserManager : IBrowserController, IDisposable
 
     private void OnUi(Action action)
     {
-        if (_owner.IsDisposed) return;
+        if (_disposed || _owner.IsDisposed || !_owner.IsHandleCreated) return;
         if (_owner.InvokeRequired) _owner.Invoke(action);
         else action();
     }
@@ -132,6 +135,8 @@ internal sealed class BrowserManager : IBrowserController, IDisposable
             core.Settings.IsPasswordAutosaveEnabled = false;
             core.Settings.IsGeneralAutofillEnabled = false;
             core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsWebMessageEnabled = false;
+            core.Settings.AreHostObjectsAllowed = false;
 
             core.ServerCertificateErrorDetected += (_, e) => OnCertificateError(s, e);
             core.BasicAuthenticationRequested += (_, e) =>
@@ -151,7 +156,21 @@ internal sealed class BrowserManager : IBrowserController, IDisposable
                 try { await core.ExecuteScriptAsync(script); }
                 catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { /* page already gone */ }
             };
-            core.NavigationStarting += (_, _) => Report(s, "connecting");
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var next) && next.Scheme is "http" or "https")
+                    core.Navigate(next.AbsoluteUri);
+            };
+            core.NavigationStarting += (_, e) =>
+            {
+                if (!IsAllowedBrowserUri(e.Uri))
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                Report(s, "connecting");
+            };
             core.NavigationCompleted += (_, _) => Report(s, s.CertificateProblem.Length > 0 ? "error" : "connected");
             core.SourceChanged += (_, _) => Report(s, null);
             core.Navigate(s.Page.Url);
@@ -167,6 +186,12 @@ internal sealed class BrowserManager : IBrowserController, IDisposable
 
     private static bool IsDevice(Session s, string url)
         => Uri.TryCreate(url, UriKind.Absolute, out var uri) && string.Equals(uri.GetLeftPart(UriPartial.Authority), s.Page.Origin, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsAllowedBrowserUri(string? url)
+    {
+        if (string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase)) return true;
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https";
+    }
 
     private void Report(Session s, string? state)
     {

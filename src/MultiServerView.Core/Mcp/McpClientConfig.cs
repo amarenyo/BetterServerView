@@ -126,7 +126,7 @@ public static class McpClientConfig
         if (exists)
         {
             backup = path + ".bak";
-            File.Copy(path, backup, overwrite: true);
+            WriteBackup(path, backup, redactToken: false);
         }
 
         WriteAtomicText(path, root.ToJsonString(JsonOut) + "\n");
@@ -147,7 +147,7 @@ public static class McpClientConfig
             return new McpConfigResult(true, path, true, false, false);
 
         var backup = path + ".bak";
-        File.Copy(path, backup, overwrite: true);
+        WriteBackup(path, backup, redactToken: true);
         servers.Remove(ServerKey);
         WriteAtomicText(path, root.ToJsonString(JsonOut) + "\n");
         return new McpConfigResult(true, path, true, false, false, BackupPath: backup);
@@ -270,7 +270,7 @@ public static class McpClientConfig
         if (exists)
         {
             backup = path + ".bak";
-            File.Copy(path, backup, overwrite: true);
+            WriteBackup(path, backup, redactToken: false);
         }
 
         WriteAtomicText(path, string.Join(doc.Newline, outLines) + doc.Newline);
@@ -288,7 +288,7 @@ public static class McpClientConfig
 
         while (outLines.Count > 0 && string.IsNullOrWhiteSpace(outLines[^1])) outLines.RemoveAt(outLines.Count - 1);
         var backup = path + ".bak";
-        File.Copy(path, backup, overwrite: true);
+        WriteBackup(path, backup, redactToken: true);
         var text = outLines.Count == 0 ? "" : string.Join(doc.Newline, outLines) + doc.Newline;
         WriteAtomicText(path, text);
         return new McpConfigResult(true, path, true, false, false, BackupPath: backup);
@@ -526,16 +526,31 @@ public static class McpClientConfig
 
     private static string UnescapeToml(string s) => s.Replace("\\\"", "\"").Replace("\\\\", "\\");
 
+    private static readonly Regex BearerTokenPattern = new(@"Bearer\s+[^\s""'\\]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static void WriteBackup(string sourcePath, string backupPath, bool redactToken)
+    {
+        var text = File.ReadAllText(sourcePath, Utf8NoBom);
+        if (redactToken) text = BearerTokenPattern.Replace(text, "Bearer <redacted>");
+        WriteAtomicText(backupPath, text);
+    }
+
     private static void WriteAtomicText(string path, string content)
     {
-        var tmp = path + ".tmp";
-        // The file contains the MCP token: on Linux/macOS only the owner may read it (set before the token is written).
-        if (!OperatingSystem.IsWindows())
+        var tmp = path + "." + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant() + ".tmp";
+        var bytes = Utf8NoBom.GetBytes(content);
+        var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        // The file may contain the MCP token: on Linux/macOS create it owner-only (0600) from the start.
+        if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try
         {
-            File.WriteAllText(tmp, "");
-            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            using (var fs = new FileStream(tmp, opts)) fs.Write(bytes);
+            File.Move(tmp, path, overwrite: true);
         }
-        File.WriteAllText(tmp, content, Utf8NoBom);
-        File.Move(tmp, path, overwrite: true);
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { /* best effort */ }
+            throw;
+        }
     }
 }

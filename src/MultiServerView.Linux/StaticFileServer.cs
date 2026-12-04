@@ -17,16 +17,19 @@ internal sealed class StaticFileServer : IDisposable
     };
 
     private readonly string _root;
+    private readonly int _port;
+    private readonly string? _ipcToken;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
 
     public string Url { get; }
 
-    public StaticFileServer(string root)
+    public StaticFileServer(string root, string? ipcToken = null)
     {
         _root = Path.GetFullPath(root);
-        var port = FreePort();
-        Url = $"http://127.0.0.1:{port}/";
+        _ipcToken = ipcToken;
+        _port = FreePort();
+        Url = $"http://127.0.0.1:{_port}/";
         _listener.Prefixes.Add(Url);
         _listener.Start();
         _ = Task.Run(LoopAsync);
@@ -56,16 +59,59 @@ internal sealed class StaticFileServer : IDisposable
     {
         try
         {
+            var host = ctx.Request.Headers["Host"];
+            if (host == null || (!host.Equals($"127.0.0.1:{_port}", StringComparison.OrdinalIgnoreCase) && !host.Equals($"localhost:{_port}", StringComparison.OrdinalIgnoreCase)))
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
             var path = Uri.UnescapeDataString(ctx.Request.Url!.AbsolutePath).TrimStart('/');
             if (path.Length == 0) path = "index.html";
+            var rootPrefix = _root.EndsWith(Path.DirectorySeparatorChar) ? _root : _root + Path.DirectorySeparatorChar;
             var full = Path.GetFullPath(Path.Combine(_root, path));
-            // never leave the UI folder
-            if (!full.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(full))
+            // never leave the UI folder (including through intermediate directory or leaf symlinks)
+            if (!full.StartsWith(rootPrefix, StringComparison.Ordinal) || !File.Exists(full))
             {
                 ctx.Response.StatusCode = 404;
                 return;
             }
-            var bytes = File.ReadAllBytes(full);
+            string canonicalRoot;
+            string canonicalFull;
+            try
+            {
+                canonicalRoot = MultiServerView.Core.PathSafety.Canonicalize(_root);
+                canonicalFull = MultiServerView.Core.PathSafety.Canonicalize(full);
+            }
+            catch (IOException)
+            {
+                ctx.Response.StatusCode = 404;
+                return;
+            }
+            var canonicalRootPrefix = canonicalRoot.EndsWith(Path.DirectorySeparatorChar) ? canonicalRoot : canonicalRoot + Path.DirectorySeparatorChar;
+            if (!canonicalFull.StartsWith(canonicalRootPrefix, StringComparison.Ordinal) || !File.Exists(canonicalFull))
+            {
+                ctx.Response.StatusCode = 404;
+                return;
+            }
+
+            ctx.Response.AddHeader("X-Frame-Options", "DENY");
+            ctx.Response.AddHeader("X-Content-Type-Options", "nosniff");
+            ctx.Response.AddHeader("Referrer-Policy", "no-referrer");
+
+            byte[] bytes;
+            if (path.Equals("index.html", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(_ipcToken))
+            {
+                var html = File.ReadAllText(full, System.Text.Encoding.UTF8);
+                var meta = $"<meta name=\"msv-ipc\" content=\"{_ipcToken}\" />";
+                var head = html.IndexOf("<head>", StringComparison.OrdinalIgnoreCase);
+                html = head >= 0 ? html.Insert(head + 6, "\n    " + meta) : meta + html;
+                bytes = System.Text.Encoding.UTF8.GetBytes(html);
+                ctx.Response.AddHeader("Cache-Control", "no-store");
+            }
+            else
+            {
+                bytes = File.ReadAllBytes(full);
+            }
             ctx.Response.ContentType = Types.TryGetValue(Path.GetExtension(full), out var t) ? t : "application/octet-stream";
             ctx.Response.ContentLength64 = bytes.Length;
             ctx.Response.OutputStream.Write(bytes);
@@ -96,5 +142,6 @@ internal sealed class NoEmbeddedRdp : IRdpController
 
     public void Layout(string sessionId, System.Drawing.Rectangle bounds, bool visible) { }
     public void Close(string sessionId) { }
+    public void CloseAll() { }
     public void SetSuspended(bool suspended) { }
 }

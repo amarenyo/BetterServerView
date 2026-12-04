@@ -10,6 +10,7 @@ public sealed record ExecResult(string StdOut, string StdErr, int ExitCode, bool
 public static class SshExec
 {
     public const int MaxOutputChars = 200_000;
+    private const int MaxOutputBytes = MaxOutputChars * 4;
 
     public static async Task<ExecResult> RunAsync(ServerEntry server, KeyEntry? key, Func<string, int, string, HostKeyTrust> check, JumpResolver? jumps,
         string command, TimeSpan timeout, CancellationToken ct = default)
@@ -22,27 +23,63 @@ public static class SshExec
     {
         using var cmd = client.CreateCommand(command);
         cmd.CommandTimeout = timeout;
-        var run = cmd.BeginExecute();
-        var wait = await Task.Run(() => WaitHandle.WaitAny(new[] { run.AsyncWaitHandle, ct.WaitHandle }, timeout), ct);
-        if (wait == 1)
-        {
-            try { cmd.CancelAsync(); } catch (Exception) { /* connection may already be broken */ }
-            ct.ThrowIfCancellationRequested();
-        }
-        if (wait == WaitHandle.WaitTimeout)
-        {
-            try { cmd.CancelAsync(); } catch (Exception) { /* connection may already be broken */ }
-            return new ExecResult(Trim(cmd.Result), Trim(cmd.Error), -1, true);
-        }
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var execTask = cmd.ExecuteAsync(ct);
+        var stdoutTask = ReadCappedAsync(cmd.OutputStream, MaxOutputBytes, readCts.Token);
+        var stderrTask = ReadCappedAsync(cmd.ExtendedOutputStream, MaxOutputBytes, readCts.Token);
+
         try
         {
-            cmd.EndExecute(run);
+            await execTask;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            readCts.Cancel();
+            throw;
         }
         catch (SshOperationTimeoutException)
         {
-            return new ExecResult(Trim(cmd.Result), Trim(cmd.Error), -1, true);
+            readCts.Cancel();
+            var (outText, outTrunc) = await stdoutTask;
+            var (errText, errTrunc) = await stderrTask;
+            return new ExecResult(Trim(outText, outTrunc), Trim(errText, errTrunc), -1, true);
         }
-        return new ExecResult(Trim(cmd.Result), Trim(cmd.Error), cmd.ExitStatus ?? 0, false);
+
+        // Command finished; allow a short drain window for any remaining pipe bytes before cancelling readers.
+        readCts.CancelAfter(500);
+        var (stdout, stdoutTrunc) = await stdoutTask;
+        var (stderr, stderrTrunc) = await stderrTask;
+        return new ExecResult(Trim(stdout, stdoutTrunc), Trim(stderr, stderrTrunc), cmd.ExitStatus ?? 0, false);
+    }
+
+    private static async Task<(string Text, bool Truncated)> ReadCappedAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        var buf = new byte[8192];
+        var truncated = false;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct);
+                if (n <= 0) break;
+                if (ms.Length < maxBytes)
+                {
+                    var take = (int)Math.Min(n, maxBytes - ms.Length);
+                    ms.Write(buf, 0, take);
+                    if (take < n) truncated = true;
+                }
+                else
+                {
+                    truncated = true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or SshException)
+        {
+            // command cancelled or stream closed; return any output captured so far
+        }
+        return (System.Text.Encoding.UTF8.GetString(ms.ToArray()), truncated);
     }
 
     /// <summary>True when an exception indicates a broken transport/connection that may succeed on a fresh reconnect.</summary>
@@ -69,8 +106,12 @@ public static class SshExec
         return false;
     }
 
-    private static string Trim(string? s) =>
-        s == null ? "" : s.Length > MaxOutputChars ? s[..MaxOutputChars] + "\n[output truncated]" : s;
+    private static string Trim(string? s, bool alreadyTruncated = false)
+    {
+        if (string.IsNullOrEmpty(s)) return alreadyTruncated ? "\n[output truncated]" : "";
+        if (s.Length > MaxOutputChars) return s[..MaxOutputChars] + "\n[output truncated]";
+        return alreadyTruncated ? s + "\n[output truncated]" : s;
+    }
 }
 
 /// <summary>A reusable SSH command execution connection (including its jump tunnel, if any).</summary>

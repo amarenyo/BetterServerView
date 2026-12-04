@@ -68,7 +68,7 @@ export function RdpWebView({
         await init('warn');
         if (cancelled) return;
 
-        const info = await api.rdpWeb(tabId, server.id);
+        const [info, hostSettings] = await Promise.all([api.rdpWeb(tabId, server.id), api.settingsGet().catch(() => null)]);
         if (cancelled) return;
         if (!info.password) throw new Error('This host has no saved password. Edit the host and enter one to connect inside the app.');
 
@@ -97,7 +97,7 @@ export function RdpWebView({
           .withDesktopSize({ width, height })
           .withExtension(displayControl(true))
           .build();
-        ui.setEnableClipboard(true);
+        ui.setEnableClipboard(hostSettings ? hostSettings.rdpClipboard : false);
         const session = await ui.connect(config);
         if (cancelled) {
           try {

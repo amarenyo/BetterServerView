@@ -71,14 +71,13 @@ public sealed class JumpTunnel : IDisposable
                     ? (hops[i + 1].Server.Host, hops[i + 1].Server.Port > 0 ? hops[i + 1].Server.Port : 22)
                     : (target.Host, target.Port > 0 ? target.Port : ServerEntry.DefaultPort(target.Protocol));
 
-                var local = FreePort();
-                var forward = new ForwardedPortLocal("127.0.0.1", (uint)local, nextHost, (uint)nextPort);
+                var forward = new ForwardedPortLocal("127.0.0.1", 0, nextHost, (uint)nextPort);
                 client.AddForwardedPort(forward);
                 forward.Start();
                 tunnel._ports.Add(forward);
 
                 host = "127.0.0.1";
-                port = local;
+                port = (int)forward.BoundPort;
             }
             tunnel.Port = port;
             return tunnel;
@@ -88,15 +87,6 @@ public sealed class JumpTunnel : IDisposable
             tunnel.Dispose();
             throw;
         }
-    }
-
-    private static int FreePort()
-    {
-        var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        var p = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        return p;
     }
 
     public void Dispose()

@@ -1,3 +1,4 @@
+using System.Xml;
 using System.Xml.Linq;
 
 namespace MultiServerView.Core.Import;
@@ -17,11 +18,26 @@ public sealed record ImportResult(List<ServerEntry> Servers, int Skipped, Dictio
 /// </summary>
 public static class MRemoteNgImporter
 {
+    private const int MaxDepth = 64;
+    private const long MaxTotalKdfIterations = 100_000_000L;
+
     public static ImportResult Parse(string xml, string masterPassword = MRemoteNgCrypto.DefaultMasterPassword)
     {
         XDocument doc;
-        try { doc = XDocument.Parse(xml); }
-        catch (System.Xml.XmlException)
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersFromEntities = 0,
+                MaxCharactersInDocument = 16 * 1024 * 1024
+            };
+            using var sr = new StringReader(xml);
+            using var reader = XmlReader.Create(sr, settings);
+            doc = XDocument.Load(reader);
+        }
+        catch (XmlException)
         {
             throw new ArgumentException("This is not a valid mRemoteNG file (confCons.xml).");
         }
@@ -34,12 +50,17 @@ public static class MRemoteNgImporter
         if (kdf <= 0) kdf = 1000;
         if (kdf > 10_000_000) throw new ArgumentException("KdfIterations in mRemoteNG file is unreasonably high.");
 
+        var ctx = new Crypto(masterPassword, mode, kdf);
+
         // The "Protected" attribute holds "ThisIsProtected" encrypted with the master password: use it to check the password.
         var check = (string?)doc.Root.Attribute("Protected");
-        if (!string.IsNullOrEmpty(check) && MRemoteNgCrypto.TryDecrypt(check, masterPassword, mode, kdf) != "ThisIsProtected")
-            throw new MasterPasswordRequiredException();
+        if (!string.IsNullOrEmpty(check))
+        {
+            ctx.ChargeKdf();
+            if (MRemoteNgCrypto.TryDecrypt(check, masterPassword, mode, kdf) != "ThisIsProtected")
+                throw new MasterPasswordRequiredException();
+        }
 
-        var ctx = new Crypto(masterPassword, mode, kdf);
         var servers = new List<ServerEntry>();
         var skipped = 0;
         Walk(doc.Root, new List<string>(), servers, ref skipped, ctx);
@@ -49,9 +70,19 @@ public static class MRemoteNgImporter
     private sealed class Crypto(string password, string mode, int kdf)
     {
         public int Failed;
+        private long _totalKdf;
+
+        public void ChargeKdf()
+        {
+            _totalKdf += kdf;
+            if (_totalKdf > MaxTotalKdfIterations)
+                throw new ArgumentException("The mRemoteNG file requires too many key derivation iterations.");
+        }
+
         public string Decrypt(string? text)
         {
             if (string.IsNullOrEmpty(text)) return "";
+            ChargeKdf();
             var plain = MRemoteNgCrypto.TryDecrypt(text, password, mode, kdf);
             if (plain == null) Failed++;
             return plain ?? "";
@@ -60,6 +91,9 @@ public static class MRemoteNgImporter
 
     private static void Walk(XElement parent, List<string> path, List<ServerEntry> output, ref int skipped, Crypto ctx)
     {
+        if (path.Count > MaxDepth)
+            throw new ArgumentException("The mRemoteNG file is nested too deeply.");
+
         foreach (var node in parent.Elements().Where(e => e.Name.LocalName == "Node"))
         {
             var type = (string?)node.Attribute("Type") ?? "Connection";
@@ -67,6 +101,8 @@ public static class MRemoteNgImporter
 
             if (type.Equals("Container", StringComparison.OrdinalIgnoreCase))
             {
+                if (path.Count >= MaxDepth)
+                    throw new ArgumentException("The mRemoteNG file is nested too deeply.");
                 path.Add(name);
                 Walk(node, path, output, ref skipped, ctx);
                 path.RemoveAt(path.Count - 1);

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Renci.SshNet;
 
 namespace MultiServerView.Core.Ssh;
@@ -5,11 +6,30 @@ namespace MultiServerView.Core.Ssh;
 /// <summary>Adds a public key to ~/.ssh/authorized_keys of a Unix server (like ssh-copy-id).</summary>
 public static class KeyInstaller
 {
+    private const int MaxPublicKeyLineLength = 16_384;
+
+    private static readonly Regex OpenSshPublicKeyPattern = new(
+        @"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+([A-Za-z0-9+/]+={0,3})(?:[ \t]+[^\r\n'\x00-\x1f\x7f]+)?$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    /// <summary>Validates that a line is a strict single-line OpenSSH public key without options, quotes, or control chars.</summary>
+    public static bool IsValidPublicKeyLine(string? publicKeyLine)
+    {
+        if (string.IsNullOrWhiteSpace(publicKeyLine)) return false;
+        var line = publicKeyLine.Trim();
+        if (line.Length == 0 || line.Length > MaxPublicKeyLineLength) return false;
+        var match = OpenSshPublicKeyPattern.Match(line);
+        if (!match.Success) return false;
+        var keyBlob = match.Groups[4].Value;
+        var buf = new byte[(keyBlob.Length * 3) / 4 + 4];
+        return Convert.TryFromBase64String(keyBlob, buf, out var written) && written >= 16;
+    }
+
     public static async Task InstallAsync(ServerEntry server, KeyEntry? loginKey, string publicKeyLine,
         Func<string, int, string, HostKeyTrust> checkHostKey, JumpResolver? jumps, CancellationToken ct = default)
     {
         var line = publicKeyLine.Trim();
-        if (line.Length == 0 || line.Any(c => c is '\'' or '\n' or '\r'))
+        if (!IsValidPublicKeyLine(line))
             throw new SshConnectException("The public key is invalid.");
 
         var tunnel = await JumpTunnel.OpenAsync(server, jumps, checkHostKey, ct);

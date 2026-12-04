@@ -105,6 +105,15 @@ interface PhotinoApi {
   receiveMessage(listener: (message: string) => void): void;
 }
 
+function readIpcToken(): string {
+  const el = document.querySelector('meta[name="msv-ipc"]');
+  const token = el?.getAttribute('content') ?? '';
+  el?.remove();
+  return token;
+}
+
+const ipcToken = typeof document !== 'undefined' ? readIpcToken() : '';
+
 function findTransport(): Transport | null {
   const w = window as unknown as { chrome?: { webview?: WebView2Api }; external?: Partial<PhotinoApi> };
   const webview = w.chrome?.webview;
@@ -116,7 +125,7 @@ function findTransport(): Transport | null {
   const photino = w.external;
   if (photino && typeof photino.sendMessage === 'function' && typeof photino.receiveMessage === 'function')
     return {
-      post: (m) => photino.sendMessage!(JSON.stringify(m)),
+      post: (m) => photino.sendMessage!(JSON.stringify(ipcToken ? { ...(m as Record<string, unknown>), ipcToken } : m)),
       onMessage: (l) =>
         photino.receiveMessage!((text) => {
           try {

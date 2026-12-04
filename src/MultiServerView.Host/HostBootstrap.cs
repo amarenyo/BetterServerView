@@ -11,7 +11,7 @@ public static class HostBootstrap
     {
         var vault = new VaultStore(Path.Combine(dataDir, "vault.msv"));
         var sourceSettings = new SyncSettingsStore(Path.Combine(dataDir, "sync.json"), platform.Secrets);
-        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
         var source = new SourceService(vault, sourceSettings, cfg => new SupabaseClient(http, cfg.Url, cfg.AnonKey));
         var appSettings = new AppSettingsStore(Path.Combine(dataDir, "settings.json"), platform.Secrets);
         var rdp = rdpFactory(() => appSettings.Current);

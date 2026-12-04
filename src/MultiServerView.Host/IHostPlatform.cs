@@ -12,6 +12,7 @@ public interface IRdpController
     void Open(string sessionId, ServerEntry server, Rectangle bounds);
     void Layout(string sessionId, Rectangle bounds, bool visible);
     void Close(string sessionId);
+    void CloseAll();
 
     /// <summary>true = hide all RDP windows (a UI overlay is on top), false = show them again.</summary>
     void SetSuspended(bool suspended);

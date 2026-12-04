@@ -34,12 +34,22 @@ internal sealed class LinuxPlatform : IHostPlatform
     public Task<string?> PickFolderAsync(string description) => _pickFolder(description);
     public bool WindowCommand(string command) => _window(command);
 
-    public void OpenFile(string path) => Start("xdg-open", path);
+    public void OpenFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
+            throw new InvalidOperationException("Only local files can be opened.");
+        if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.Scheme != Uri.UriSchemeFile)
+            throw new InvalidOperationException("Only local files can be opened.");
+        var full = Path.GetFullPath(path);
+        if (!File.Exists(full)) throw new FileNotFoundException("File not found.", full);
+        Start("xdg-open", full);
+    }
 
     public void RevealInFileManager(string path)
     {
         // most file managers cannot select a file from the command line: open its folder
-        var dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? path;
+        var full = Path.GetFullPath(path);
+        var dir = Directory.Exists(full) ? full : Path.GetDirectoryName(full) ?? full;
         Start("xdg-open", dir);
     }
 
@@ -63,10 +73,12 @@ internal sealed class LinuxPlatform : IHostPlatform
     public void OpenExternalRdp(ServerEntry server)
     {
         var host = (server.Host ?? "").Trim();
-        if (host.Length == 0 || host.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '"', '\'', '/', '\\' }) >= 0)
+        if (host.Length == 0 || host.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '"', '\'', '/', '\\', '@', '?', '#' }) >= 0
+            || Uri.CheckHostName(host) == UriHostNameType.Unknown)
             throw new InvalidOperationException("Invalid RDP host name.");
         var port = server.Port is > 0 and <= 65535 ? server.Port : 3389;
-        var target = $"{host}:{port}";
+        var hostForUrl = host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;
+        var target = $"{hostForUrl}:{port}";
         foreach (var exe in new[] { "xfreerdp3", "xfreerdp", "wlfreerdp" })
             if (Which(exe) != null)
             {
@@ -151,7 +163,11 @@ internal sealed class KeyFileProtector : ISecretProtector
             if (_key != null) return _key;
             if (File.Exists(_keyFile)) return _key = Convert.FromBase64String(File.ReadAllText(_keyFile).Trim());
 
-            Directory.CreateDirectory(Path.GetDirectoryName(_keyFile)!);
+            var dir = Path.GetDirectoryName(_keyFile)!;
+            Directory.CreateDirectory(dir);
+            if (!OperatingSystem.IsWindows())
+                try { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+                catch (IOException) { /* best effort */ }
             var key = RandomNumberGenerator.GetBytes(32);
             var bytes = Encoding.UTF8.GetBytes(Convert.ToBase64String(key));
             var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
@@ -174,6 +190,7 @@ internal sealed class KeyFileProtector : ISecretProtector
     public string Unprotect(string protectedText)
     {
         var all = Convert.FromBase64String(protectedText);
+        if (all.Length < 28) throw new CryptographicException("Protected secret is truncated.");
         var nonce = all[..12];
         var tag = all[12..28];
         var cipher = all[28..];

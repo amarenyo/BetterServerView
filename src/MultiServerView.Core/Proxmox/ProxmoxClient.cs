@@ -50,6 +50,7 @@ public sealed class ProxmoxClient : IDisposable
     {
         var handler = new HttpClientHandler
         {
+            AllowAutoRedirect = false,
             ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
                 errors == SslPolicyErrors.None
                 || (entry.CertFingerprint.Length > 0 && cert != null && string.Equals(FingerprintOf(cert), Clean(entry.CertFingerprint), StringComparison.OrdinalIgnoreCase))
@@ -68,9 +69,14 @@ public sealed class ProxmoxClient : IDisposable
         var trusted = false;
         var handler = new HttpClientHandler
         {
+            AllowAutoRedirect = false,
             ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
             {
-                if (cert != null) seen = new X509Certificate2(cert);
+                if (cert != null)
+                {
+                    seen?.Dispose();
+                    seen = new X509Certificate2(cert);
+                }
                 trusted = errors == SslPolicyErrors.None;
                 return true; // only look, send nothing
             }
@@ -153,8 +159,10 @@ public sealed class ProxmoxClient : IDisposable
     /// <summary>Determines the operating system, protocol and - if possible - the IP address of a guest.</summary>
     public async Task<ProxmoxGuest> DescribeAsync(ProxmoxVm vm, CancellationToken ct = default)
     {
+        var node = ValidateNodeName(vm.Node);
+        if (vm.Type is not ("qemu" or "lxc")) throw new ArgumentException("Unknown VM type: " + vm.Type);
         JsonNode? config = null;
-        try { config = await GetAsync($"/nodes/{vm.Node}/{vm.Type}/{vm.VmId}/config", ct); }
+        try { config = await GetAsync($"/nodes/{Uri.EscapeDataString(node)}/{vm.Type}/{vm.VmId}/config", ct); }
         catch (ProxmoxException) { /* without the configuration we know less, importing still works */ }
 
         var ostype = Str(config, "ostype").ToLowerInvariant();
@@ -175,7 +183,8 @@ public sealed class ProxmoxClient : IDisposable
 
     private async Task<string?> AgentIpAsync(ProxmoxVm vm, CancellationToken ct)
     {
-        var data = await GetAsync($"/nodes/{vm.Node}/qemu/{vm.VmId}/agent/network-get-interfaces", ct);
+        var node = ValidateNodeName(vm.Node);
+        var data = await GetAsync($"/nodes/{Uri.EscapeDataString(node)}/qemu/{vm.VmId}/agent/network-get-interfaces", ct);
         var interfaces = (data?["result"] as JsonArray) ?? (data as JsonArray);
         if (interfaces == null) return null;
 
@@ -192,7 +201,8 @@ public sealed class ProxmoxClient : IDisposable
 
     private async Task<string?> ContainerIpAsync(ProxmoxVm vm, CancellationToken ct)
     {
-        var data = await GetAsync($"/nodes/{vm.Node}/lxc/{vm.VmId}/interfaces", ct);
+        var node = ValidateNodeName(vm.Node);
+        var data = await GetAsync($"/nodes/{Uri.EscapeDataString(node)}/lxc/{vm.VmId}/interfaces", ct);
         if (data is not JsonArray nics) return null;
         foreach (var nic in nics)
         {
@@ -201,6 +211,16 @@ public sealed class ProxmoxClient : IDisposable
             if (UsableIpv4(ip)) return ip;
         }
         return null;
+    }
+
+    public static string ValidateNodeName(string node)
+    {
+        if (string.IsNullOrEmpty(node) || node.Length > 63 || node is "." or ".." || node.Contains("..", StringComparison.Ordinal) || !char.IsAsciiLetterOrDigit(node[0]))
+            throw new ArgumentException("Invalid node name.");
+        foreach (var ch in node)
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('.' or '_' or '-'))
+                throw new ArgumentException("Invalid node name.");
+        return node;
     }
 
     // ---------------------------------------------------------------------------------------------------- Helpers (public for tests)
@@ -266,9 +286,9 @@ public sealed class ProxmoxClient : IDisposable
         if (action is not ("start" or "shutdown" or "stop" or "reboot" or "reset" or "suspend" or "resume"))
             throw new ArgumentException("Unknown power action: " + action);
         if (type is not ("qemu" or "lxc")) throw new ArgumentException("Unknown VM type: " + type);
-        if (node.Length == 0 || node.IndexOfAny(new[] { '/', '\\', '?', '#', ' ' }) >= 0) throw new ArgumentException("Invalid node name.");
+        node = ValidateNodeName(node);
         if (type == "lxc" && action is "reset" or "resume") throw new ArgumentException("Containers do not support \"" + action + "\".");
-        await SendAsync(HttpMethod.Post, $"/nodes/{node}/{type}/{vmId}/status/{action}", ct);
+        await SendAsync(HttpMethod.Post, $"/nodes/{Uri.EscapeDataString(node)}/{type}/{vmId}/status/{action}", ct);
     }
 
     private Task<JsonNode?> GetAsync(string path, CancellationToken ct) => SendAsync(HttpMethod.Get, path, ct);

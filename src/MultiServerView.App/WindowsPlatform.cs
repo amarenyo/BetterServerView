@@ -40,19 +40,29 @@ internal sealed class WindowsPlatform : IHostPlatform
 
     public void OpenFile(string path)
     {
+        if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("Only local files can be opened.");
+        var trimmed = path.Trim();
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\/", StringComparison.Ordinal) || trimmed.StartsWith(@"/\", StringComparison.Ordinal))
+            throw new InvalidOperationException("Network paths cannot be opened directly.");
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) && (!uri.IsFile || uri.IsUnc))
+            throw new InvalidOperationException("Only local files can be opened.");
+        var full = Path.GetFullPath(trimmed);
+        if (full.StartsWith(@"\\", StringComparison.Ordinal) || !File.Exists(full))
+            throw new FileNotFoundException("File not found.", full);
         try
         {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
         }
         catch (System.ComponentModel.Win32Exception)
         {
             // no program is associated with this file type: ask "Open with..."
-            Process.Start(new ProcessStartInfo("rundll32.exe") { ArgumentList = { "shell32.dll,OpenAs_RunDLL", path }, UseShellExecute = false });
+            Process.Start(new ProcessStartInfo("rundll32.exe") { ArgumentList = { "shell32.dll,OpenAs_RunDLL", full }, UseShellExecute = false });
         }
     }
 
     public void RevealInFileManager(string path) =>
-        Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { "/select,", path }, UseShellExecute = false });
+        Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { "/select,", Path.GetFullPath(path) }, UseShellExecute = false });
 
     public void MoveToTrash(IReadOnlyList<string> paths)
     {
@@ -123,42 +133,46 @@ internal sealed class WindowsPlatform : IHostPlatform
     {
         if (!Core.Update.UpdateChecker.IsGitHubUrl(setupUrl, Core.Update.UpdateChecker.Repository))
             throw new InvalidOperationException("Refusing to download update from an untrusted URL.");
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+            throw new InvalidOperationException("Refusing to install update without a verified SHA-256 checksum.");
+        var safeVersion = Core.Update.UpdateChecker.SanitizeVersionForFileName(version);
         if (Interlocked.Exchange(ref _installing, 1) != 0)
             throw new InvalidOperationException("An update download is already in progress.");
 
-        var safeVersion = Core.Update.UpdateChecker.SanitizeVersionForFileName(version);
-        var file = Path.Combine(Path.GetTempPath(), "MultiServerView-Setup-" + safeVersion + ".exe");
-        var part = file + "." + Guid.NewGuid().ToString("N")[..8] + ".part";
+        var updatesRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MultiServerView", "Updates");
+        var runDir = Path.Combine(updatesRoot, Guid.NewGuid().ToString("N"));
+        var file = Path.Combine(runDir, "MultiServerView-Setup-" + safeVersion + ".exe");
+        var part = file + ".part";
         try
         {
+            Directory.CreateDirectory(runDir);
             using (var response = await Http.GetAsync(setupUrl, HttpCompletionOption.ResponseHeadersRead))
             {
                 response.EnsureSuccessStatusCode();
                 var finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? "";
-                if (!Core.Update.UpdateChecker.IsGitHubUrl(finalUrl, Core.Update.UpdateChecker.Repository))
+                if (!Core.Update.UpdateChecker.IsGitHubDownloadUrl(finalUrl, Core.Update.UpdateChecker.Repository))
                     throw new InvalidOperationException("Update download redirected to an untrusted host.");
-                await using (var fs = File.Create(part))
+                await using (var fs = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     await response.Content.CopyToAsync(fs);
                 }
                 if (response.Content.Headers.ContentLength is { } expected && new FileInfo(part).Length != expected)
                     throw new IOException("The update download was incomplete. Please try again.");
             }
-            if (!string.IsNullOrEmpty(expectedSha256))
-            {
-                await using var checkStream = File.OpenRead(part);
-                var actual = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(checkStream));
-                if (!actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("The downloaded update failed SHA-256 verification.");
-            }
-            File.Move(part, file, overwrite: true);
+            File.Move(part, file, overwrite: false);
+            // Hold a non-writable read handle across SHA-256 verification and Process.Start to close the TOCTOU window.
+            await using var verifyStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var actual = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(verifyStream));
+            if (!actual.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The downloaded update failed SHA-256 verification.");
+
             // Inno Setup: silent, closes this app, starts the new version when done (/relaunch=1 triggers the silent [Run] entry).
             Process.Start(new ProcessStartInfo(file, "/SILENT /CLOSEAPPLICATIONS /NOCANCEL /relaunch=1") { UseShellExecute = true });
             _window("close");
         }
         catch
         {
-            try { if (File.Exists(part)) File.Delete(part); } catch { /* ignore cleanup errors */ }
+            try { if (Directory.Exists(runDir)) Directory.Delete(runDir, recursive: true); } catch { /* ignore cleanup errors */ }
             throw;
         }
         finally

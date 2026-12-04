@@ -1,4 +1,6 @@
+#if DEBUG
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MultiServerView.Core;
@@ -7,12 +9,13 @@ using MultiServerView.Host;
 namespace MultiServerView.Linux;
 
 /// <summary>
-/// Test helper (never used by the normal app): `multiserverview --testbridge &lt;port&gt; &lt;dataDir&gt;` exposes the bridge over
-/// plain HTTP on 127.0.0.1 so the real UI can be driven from a browser script without a window.
-/// POST /call = one bridge message, GET /events = queued events (JSON array).
+/// Debug-only test helper (excluded from Release builds): `multiserverview --testbridge &lt;port&gt; &lt;dataDir&gt;` exposes the bridge
+/// over loopback HTTP with a per-run bearer token.
 /// </summary>
 internal static class TestBridge
 {
+    private const int MaxBodyBytes = 5 * 1024 * 1024;
+
     public static int Run(int port, string dataDir)
     {
         Directory.CreateDirectory(dataDir);
@@ -20,10 +23,11 @@ internal static class TestBridge
         var platform = new LinuxPlatform(dataDir, _ => Task.FromResult<string?>(null), _ => Task.FromResult<string?>(null), _ => false);
         using var bridge = HostBootstrap.Create(dataDir, platform, e => { lock (events) events.Add(JsonSerializer.Serialize(e, Json.Options)); }, _ => new NoEmbeddedRdp());
 
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         var listener = new HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         listener.Start();
-        Console.WriteLine("test bridge on " + port);
+        Console.WriteLine($"test bridge on {port} (Bearer {token})");
         while (true)
         {
             var ctx = listener.GetContext();
@@ -31,14 +35,34 @@ internal static class TestBridge
             {
                 try
                 {
-                    ctx.Response.AddHeader("Access-Control-Allow-Origin", "*");
-                    ctx.Response.AddHeader("Access-Control-Allow-Headers", "*");
-                    byte[] body;
-                    if (ctx.Request.HttpMethod == "OPTIONS") body = [];
-                    else if (ctx.Request.Url!.AbsolutePath == "/call")
+                    var host = ctx.Request.Headers["Host"];
+                    if (host == null || (!host.Equals($"127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase) && !host.Equals($"localhost:{port}", StringComparison.OrdinalIgnoreCase)) || ctx.Request.Headers["Origin"] != null)
                     {
-                        using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                        body = Encoding.UTF8.GetBytes(await bridge.HandleAsync(await reader.ReadToEndAsync()));
+                        ctx.Response.StatusCode = 403;
+                        return;
+                    }
+                    var auth = ctx.Request.Headers["Authorization"];
+                    const string prefix = "Bearer ";
+                    var given = auth != null && auth.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? auth[prefix.Length..].Trim() : "";
+                    if (given.Length != token.Length || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(given), Encoding.ASCII.GetBytes(token)))
+                    {
+                        ctx.Response.StatusCode = 401;
+                        return;
+                    }
+
+                    byte[] body;
+                    if (ctx.Request.Url!.AbsolutePath == "/call")
+                    {
+                        if (ctx.Request.ContentLength64 > MaxBodyBytes) { ctx.Response.StatusCode = 413; return; }
+                        using var ms = new MemoryStream();
+                        var buf = new byte[16 * 1024];
+                        int n;
+                        while ((n = await ctx.Request.InputStream.ReadAsync(buf)) > 0)
+                        {
+                            if (ms.Length + n > MaxBodyBytes) { ctx.Response.StatusCode = 413; return; }
+                            ms.Write(buf, 0, n);
+                        }
+                        body = Encoding.UTF8.GetBytes(await bridge.HandleAsync(Encoding.UTF8.GetString(ms.ToArray())));
                     }
                     else
                     {
@@ -55,3 +79,4 @@ internal static class TestBridge
         }
     }
 }
+#endif

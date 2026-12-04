@@ -12,7 +12,7 @@ namespace MultiServerView.Core.Sftp;
 public sealed partial class SftpSession
 {
     private static string PartName(string fileName)
-        => "." + (fileName.Length > 60 ? fileName[..60] : fileName) + ".msv-part-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        => "." + (fileName.Length > 60 ? fileName[..60] : fileName) + ".msv-part-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 
     /// <summary>What is already in the target folders of one transfer (each folder is listed once).</summary>
     private sealed class FolderCache
@@ -90,6 +90,11 @@ public sealed partial class SftpSession
 
     private static void PutInPlace(SftpClient target, string temporary, string final, bool replaces, int? mode)
     {
+        if (mode is { } preBits)
+        {
+            try { target.ChangePermissions(temporary, short.Parse(Convert.ToString(preBits, 8))); }
+            catch (Exception ex) when (ex is SshException or NotSupportedException) { /* some servers do not allow it */ }
+        }
         try
         {
             target.RenameFile(temporary, final, isPosix: true); // replaces in one step where the server supports it
@@ -99,28 +104,23 @@ public sealed partial class SftpSession
             if (replaces) target.DeleteFile(final);
             target.RenameFile(temporary, final);
         }
-        if (mode is not { } bits) return;
-        try { target.ChangePermissions(final, short.Parse(Convert.ToString(bits, 8))); }
-        catch (Exception ex) when (ex is SshException or NotSupportedException) { /* some servers do not allow it */ }
     }
 
     /// <summary>The same for a download: the file on this PC is replaced only by a complete one.</summary>
     public static async Task SafeLocalWriteAsync(string final, Func<Stream, Task> write)
     {
         var existing = new FileInfo(final);
-        // writing through a link keeps it a link
-        if (existing.Exists && existing.LinkTarget != null)
-        {
-            await using var through = File.Create(final);
-            await write(through);
-            return;
-        }
+        if (existing.LinkTarget != null)
+            throw new InvalidOperationException($"Refusing to overwrite symbolic link \"{final}\".");
         if (existing.Exists && existing.IsReadOnly) throw new UnauthorizedAccessException($"\"{final}\" is write-protected.");
 
         var temporary = Path.Combine(Path.GetDirectoryName(final)!, PartName(Path.GetFileName(final)));
         try
         {
-            await using (var stream = File.Create(temporary))
+            var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows())
+                opts.UnixCreateMode = existing.Exists ? File.GetUnixFileMode(final) : (UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            await using (var stream = new FileStream(temporary, opts))
                 await write(stream);
             if (!File.Exists(final)) File.Move(temporary, final);
             else if (OperatingSystem.IsWindows())
@@ -131,7 +131,6 @@ public sealed partial class SftpSession
             }
             else
             {
-                File.SetUnixFileMode(temporary, File.GetUnixFileMode(final));
                 File.Move(temporary, final, overwrite: true);
             }
         }

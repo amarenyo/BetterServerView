@@ -17,6 +17,7 @@ public sealed partial class MainForm : Form
 
     private readonly WebView2 _web = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Background };
     private readonly Bridge _bridge;
+    private readonly BrowserManager _browser;
     private RdpManager _rdp = null!;
 
     private readonly string? _smokeDir;
@@ -42,7 +43,8 @@ public sealed partial class MainForm : Form
         var browserData = !string.IsNullOrWhiteSpace(dataOverride)
             ? Path.Combine(dataOverride, "webview-hosts")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MultiServerView", "webview-hosts");
-        platform.Browser = new BrowserManager(this, Emit, browserData);
+        _browser = new BrowserManager(this, Emit, browserData);
+        platform.Browser = _browser;
         platform.FileDrag = StartFileDrag;
         _bridge = HostBootstrap.Create(roaming, platform, Emit, settings =>
         {
@@ -200,13 +202,18 @@ public sealed partial class MainForm : Form
             var core = _web.CoreWebView2;
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
-            core.Settings.AreDevToolsEnabled = Environment.GetEnvironmentVariable("MSV_DEV_URL") != null;
+            var devUrl = GetAllowedDevUrl();
+            core.Settings.AreDevToolsEnabled = devUrl != null;
             // Ctrl+Tab, Ctrl+W, Ctrl+1..9 etc. belong to the UI and not to the browser.
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsZoomControlEnabled = false;
             // CSS "app-region: drag" on the tab bar makes it the title bar (drag, double-click, snap).
             core.Settings.IsNonClientRegionSupportEnabled = true;
             core.WebMessageReceived += OnWebMessage;
+            core.NavigationStarting += (_, args) =>
+            {
+                if (!IsAllowedUiOrigin(args.Uri, devUrl)) args.Cancel = true;
+            };
             if (_smokeDir != null)
                 core.NavigationCompleted += (_, _) =>
                 {
@@ -215,10 +222,10 @@ public sealed partial class MainForm : Form
                     _ = RunSmokeAsync();
                 };
 
-            // Allow the clipboard (terminal: paste via right click / Ctrl+Shift+V) without asking.
+            // Allow the clipboard (terminal: paste via right click / Ctrl+Shift+V) only for our own UI origin.
             core.PermissionRequested += (_, args) =>
             {
-                if (args.PermissionKind is CoreWebView2PermissionKind.ClipboardRead)
+                if (args.PermissionKind is CoreWebView2PermissionKind.ClipboardRead && IsAllowedUiOrigin(args.Uri, devUrl))
                     args.State = CoreWebView2PermissionState.Allow;
             };
 
@@ -230,16 +237,14 @@ public sealed partial class MainForm : Form
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.ToString()) { UseShellExecute = true });
             };
 
-            // Dev mode: `set MSV_DEV_URL=http://localhost:5173` -> Vite dev server with hot reload.
-            var devUrl = Environment.GetEnvironmentVariable("MSV_DEV_URL");
-            if (!string.IsNullOrWhiteSpace(devUrl))
+            if (devUrl != null)
             {
-                core.Navigate(devUrl);
+                core.Navigate(devUrl.AbsoluteUri);
             }
             else
             {
                 var wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-                core.SetVirtualHostNameToFolderMapping(Host, wwwroot, CoreWebView2HostResourceAccessKind.Allow);
+                core.SetVirtualHostNameToFolderMapping(Host, wwwroot, CoreWebView2HostResourceAccessKind.DenyCors);
                 core.Navigate($"https://{Host}/index.html");
             }
         }
@@ -252,8 +257,32 @@ public sealed partial class MainForm : Form
         }
     }
 
+    private static Uri? GetAllowedDevUrl()
+    {
+#if DEBUG
+        var raw = Environment.GetEnvironmentVariable("MSV_DEV_URL");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri)
+            && uri.Scheme is "http" or "https"
+            && uri.IsLoopback)
+            return uri;
+#endif
+        return null;
+    }
+
+    private static bool IsAllowedUiOrigin(string? url, Uri? devUrl)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (devUrl != null)
+            return string.Equals(uri.GetLeftPart(UriPartial.Authority), devUrl.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+        return string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+               && string.Equals(uri.Host, Host, StringComparison.OrdinalIgnoreCase)
+               && uri.IsDefaultPort;
+    }
+
     private async void OnWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!IsAllowedUiOrigin(e.Source, GetAllowedDevUrl())) return;
         var request = e.WebMessageAsJson;
         // Everything except receiving the message runs in the background (PBKDF2, SSH connect, HTTP, ...).
         var reply = await Task.Run(() => _bridge.HandleAsync(request));
@@ -273,6 +302,7 @@ public sealed partial class MainForm : Form
             Environment.Exit(exitCode);
         });
 
+        try { _browser.Dispose(); Log("Browser cleaned up"); } catch (Exception ex) { Log("Browser error: " + ex.Message); }
         try { _rdp.Dispose(); Log("RDP cleaned up"); } catch (Exception ex) { Log("RDP error: " + ex.Message); }
 
         // Cleaning up the network sessions can block on a hanging connection (closing SSH channels).

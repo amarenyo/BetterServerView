@@ -102,7 +102,7 @@ public class LocalFsFeatureTests : IDisposable
     [InlineData("evil.desktop", true)]
     [InlineData("config.yaml", false)]
     [InlineData("nginx.conf", false)]
-    [InlineData("deploy.sh", false)]
+    [InlineData("deploy.sh", true)]
     [InlineData("README", false)]
     public void IsBlockedExternalExtension_blocks_executables_and_allows_text(string fileName, bool blocked)
     {

@@ -41,21 +41,32 @@ public sealed class WebProxyHub : IDisposable
         return (session.FrameUrl(target.StartPath), session.EntryUrl(target.StartPath));
     }
 
+    /// <summary>Issues a fresh single-use entry URL for opening an already-open tab in the system browser.</summary>
+    public string? IssueExternalUrl(string sessionId)
+        => _sessions.TryGetValue(sessionId, out var session) ? session.EntryUrl(session.StartPath) : null;
+
     public void Close(string sessionId)
     {
         if (_sessions.TryRemove(sessionId, out var old)) old.Dispose();
     }
 
-    public void Dispose()
+    public void CloseAll()
     {
-        foreach (var key in _sessions.Keys) Close(key);
+        foreach (var key in _sessions.Keys.ToList()) Close(key);
     }
+
+    public void Dispose() => CloseAll();
 }
 
 internal sealed class WebProxySession : IDisposable
 {
     private const int MaxRewriteBytes = 12 * 1024 * 1024;
     private const int MaxReplayBytes = 8 * 1024 * 1024;
+    private static readonly TimeSpan EntryTokenTtl = TimeSpan.FromSeconds(30);
+    private static readonly object LoopbackPoolGate = new();
+    private static readonly HashSet<string> UsedLoopbackIps = new(StringComparer.Ordinal);
+    private static readonly string[] LoopbackPool = Enumerable.Range(1, 32).Select(i => $"127.0.1.{i}").ToArray();
+
     private static readonly HashSet<string> SkipRequest = new(StringComparer.OrdinalIgnoreCase)
     {
         "Host", "Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -79,14 +90,20 @@ internal sealed class WebProxySession : IDisposable
     private readonly HttpClient _http;
     private readonly CookieContainer _jar = new();
     private readonly Uri _realUri;
-    private readonly string _token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+    private readonly string _cookieToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _entryTokens = new(StringComparer.Ordinal);
+    private readonly string _bindIp;
+    private readonly bool _ownsPooledIp;
     private readonly int _port;
     private readonly string _proxyOrigin;
     private readonly string _cookiePrefix;
     /// <summary>Scripts added to every page: the cookie handling, then the automatic login.</summary>
     private readonly string _pageScripts;
+    private readonly IReadOnlyList<string> _scriptHashes;
     private volatile bool _basicActive;
     private volatile string _certificateProblem = "";
+
+    public string StartPath => _target.StartPath;
 
     public WebProxySession(WebTarget target, string connectHost, int connectPort, string username, string password, Func<string, int, string, HostKeyTrust> checkCertificate)
     {
@@ -98,7 +115,12 @@ internal sealed class WebProxySession : IDisposable
         _checkCertificate = checkCertificate;
         _realUri = new Uri(target.Origin + "/");
         _cookiePrefix = WebRewriter.CookiePrefix(target.Origin);
-        _pageScripts = WebRewriter.BuildCookieScript(_cookiePrefix) + WebRewriter.BuildAutoLoginScript(username, password);
+        var cookieJs = WebRewriter.BuildCookieJs(_cookiePrefix);
+        var loginJs = WebRewriter.BuildAutoLoginJs(username, password);
+        var hashes = new List<string> { WebRewriter.ScriptSha256(cookieJs) };
+        if (loginJs.Length > 0) hashes.Add(WebRewriter.ScriptSha256(loginJs));
+        _scriptHashes = hashes;
+        _pageScripts = "<script>" + cookieJs + "</script>" + (loginJs.Length > 0 ? "<script>" + loginJs + "</script>" : "");
 
         var handler = new SocketsHttpHandler
         {
@@ -113,15 +135,31 @@ internal sealed class WebProxySession : IDisposable
         handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, errors) => ValidateCertificate(certificate, errors);
         _http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
 
+        (_bindIp, _ownsPooledIp) = AcquireBindIp();
+        var bindAddr = IPAddress.Parse(_bindIp);
         for (var attempt = 0; ; attempt++)
         {
-            var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            _port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
+            var probe = new TcpListener(bindAddr, 0);
             try
             {
-                _listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
+                probe.Start();
+                _port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                probe.Stop();
+            }
+            catch (SocketException) when (_ownsPooledIp)
+            {
+                ReleaseBindIp(_bindIp, _ownsPooledIp);
+                _bindIp = "127.0.0.1";
+                _ownsPooledIp = false;
+                bindAddr = IPAddress.Loopback;
+                probe = new TcpListener(bindAddr, 0);
+                probe.Start();
+                _port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                probe.Stop();
+            }
+            try
+            {
+                _listener.Prefixes.Add($"http://{_bindIp}:{_port}/");
                 _listener.Start();
                 break;
             }
@@ -130,20 +168,67 @@ internal sealed class WebProxySession : IDisposable
                 _listener.Prefixes.Clear();
             }
         }
-        _proxyOrigin = $"http://127.0.0.1:{_port}";
+        _proxyOrigin = $"http://{_bindIp}:{_port}";
         _ = Task.Run(AcceptLoop);
     }
 
-    /// <summary>Address for the frame inside the app (the cookie is set by the entry address).</summary>
+    private static (string Ip, bool Pooled) AcquireBindIp()
+    {
+        // Linux routes all of 127.0.0.0/8 to lo: giving each tab its own 127.0.1.x host isolates browser cookies and SameSite per device.
+        if (OperatingSystem.IsWindows()) return ("127.0.0.1", false);
+        lock (LoopbackPoolGate)
+        {
+            foreach (var candidate in LoopbackPool)
+            {
+                if (UsedLoopbackIps.Add(candidate)) return (candidate, true);
+            }
+        }
+        return ("127.0.0.1", false);
+    }
+
+    private static void ReleaseBindIp(string ip, bool pooled)
+    {
+        if (!pooled) return;
+        lock (LoopbackPoolGate) UsedLoopbackIps.Remove(ip);
+    }
+
+    /// <summary>Address for the frame inside the app (uses a short-lived, single-use entry token).</summary>
     public string FrameUrl(string path) => EntryUrl(path);
 
-    /// <summary>First address to open: it checks the token, sets the access cookie and goes on to the real page.</summary>
-    public string EntryUrl(string path) => $"{_proxyOrigin}/__msv/{_token}/?to={Uri.EscapeDataString(path)}";
+    /// <summary>First address to open: exchanges a single-use token for the HttpOnly session cookie and redirects to the real page.</summary>
+    public string EntryUrl(string path)
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var kv in _entryTokens)
+            if (kv.Value <= now) _entryTokens.TryRemove(kv.Key, out _);
+        var entryToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        _entryTokens[entryToken] = now + EntryTokenTtl;
+        return $"{_proxyOrigin}/__msv/{entryToken}/?to={Uri.EscapeDataString(path)}";
+    }
+
+    private bool TryRedeemEntryToken(string candidate)
+    {
+        if (candidate.Length != 48) return false;
+        var now = DateTimeOffset.UtcNow;
+        string? matched = null;
+        foreach (var kv in _entryTokens)
+        {
+            if (kv.Value <= now)
+            {
+                _entryTokens.TryRemove(kv.Key, out _);
+                continue;
+            }
+            if (SameSecret(kv.Key, candidate)) matched = kv.Key;
+        }
+        return matched != null && _entryTokens.TryRemove(matched, out var expires) && expires > now;
+    }
 
     public void Dispose()
     {
         try { _cts.Cancel(); } catch (ObjectDisposedException) { /* already disposed */ }
         try { _listener.Close(); } catch (Exception) { /* already closed */ }
+        ReleaseBindIp(_bindIp, _ownsPooledIp);
+        _entryTokens.Clear();
         _http.Dispose();
         _cts.Dispose();
     }
@@ -182,28 +267,40 @@ internal sealed class WebProxySession : IDisposable
     private static bool SameSecret(string a, string b)
         => a.Length == b.Length && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(a), Encoding.ASCII.GetBytes(b));
 
+    private static bool IsSafeRelativePath(string path)
+    {
+        if (path.Length == 0 || path[0] != '/') return false;
+        if (path.StartsWith("//", StringComparison.Ordinal) || path.StartsWith("/\\", StringComparison.Ordinal)) return false;
+        foreach (var c in path)
+            if (c < 0x20 || c == 0x7f || c == '\\') return false;
+        return true;
+    }
+
     private async Task HandleAsync(HttpListenerContext ctx)
     {
         try
         {
             var request = ctx.Request;
-            // Only requests for the exact local address (no DNS rebinding) and from this page itself (no other web site).
-            if (request.Headers["Host"] != $"127.0.0.1:{_port}") { Refuse(ctx, "HOST", "the request did not use the local address of this tab"); return; }
+            // Only requests for the exact local address (no DNS rebinding) and from this page itself (no other web site or opaque null origin).
+            if (request.Headers["Host"] != $"{_bindIp}:{_port}") { Refuse(ctx, "HOST", "the request did not use the local address of this tab"); return; }
             var origin = request.Headers["Origin"];
-            if (!string.IsNullOrEmpty(origin) && origin != _proxyOrigin && origin != "null") { Refuse(ctx, "ORIGIN", "the request came from another web page"); return; }
+            if (!string.IsNullOrEmpty(origin) && origin != _proxyOrigin) { Refuse(ctx, "ORIGIN", "the request came from another web page"); return; }
 
             var path = request.RawUrl ?? "/";
-            var entry = $"/__msv/{_token}/";
+            if (!IsSafeRelativePath(path)) { Refuse(ctx, "PATH", "the request path is not valid"); return; }
             if (path.StartsWith("/__msv/", StringComparison.Ordinal))
             {
-                if (!path.StartsWith(entry, StringComparison.Ordinal)) { Refuse(ctx, "TOKEN", "the address of this tab is out of date. Reload the tab"); return; }
+                var rest = path["/__msv/".Length..];
+                var slash = rest.IndexOf('/');
+                var candidate = slash > 0 ? rest[..slash] : "";
+                if (slash <= 0 || !TryRedeemEntryToken(candidate)) { Refuse(ctx, "TOKEN", "the address of this tab is out of date. Reload the tab"); return; }
                 var to = "/";
-                var q = path.IndexOf("?to=", StringComparison.Ordinal);
-                if (q >= 0) to = Uri.UnescapeDataString(path[(q + 4)..]);
-                if (to.Length == 0 || to[0] != '/' || to.StartsWith("//", StringComparison.Ordinal)) to = "/";
+                var q = rest.IndexOf("?to=", slash, StringComparison.Ordinal);
+                if (q >= 0) to = Uri.UnescapeDataString(rest[(q + 4)..]);
+                if (!IsSafeRelativePath(to)) to = "/";
                 // Windows shows the page inside a window of another origin: the cookie has to be allowed in such a frame.
                 var attributes = OperatingSystem.IsWindows() ? "SameSite=None; Secure" : "SameSite=Strict";
-                ctx.Response.AppendHeader("Set-Cookie", $"{AccessCookieName}={_token}; Path=/; HttpOnly; {attributes}");
+                ctx.Response.AppendHeader("Set-Cookie", $"{AccessCookieName}={_cookieToken}; Path=/; HttpOnly; {attributes}");
                 ctx.Response.StatusCode = 302;
                 ctx.Response.RedirectLocation = to;
                 ctx.Response.Close();
@@ -211,7 +308,7 @@ internal sealed class WebProxySession : IDisposable
             }
 
             var cookies = ParseCookies(request.Headers["Cookie"]);
-            if (!cookies.TryGetValue(AccessCookieName, out var presented) || !SameSecret(presented, _token))
+            if (!cookies.TryGetValue(AccessCookieName, out var presented) || !SameSecret(presented, _cookieToken))
             {
                 Refuse(ctx, "COOKIE", "the built-in browser of this system did not send back the access cookie of the tab. "
                     + "Use the globe button at the top right to open the page in your normal browser instead");
@@ -279,6 +376,7 @@ internal sealed class WebProxySession : IDisposable
 
     private Uri UpstreamUri(string pathAndQuery, bool webSocket = false)
     {
+        if (!IsSafeRelativePath(pathAndQuery)) throw new InvalidOperationException("Invalid upstream path.");
         var scheme = webSocket ? (_target.IsHttps ? "wss" : "ws") : _target.Scheme;
         var host = _connectHost.Contains(':') && !_connectHost.StartsWith('[') ? $"[{_connectHost}]" : _connectHost;
         return new Uri($"{scheme}://{host}:{_connectPort}{pathAndQuery}");
@@ -303,7 +401,7 @@ internal sealed class WebProxySession : IDisposable
         }
         if (content != null && request.ContentType != null) content.Headers.TryAddWithoutValidation("Content-Type", request.ContentType);
         var origin = request.Headers["Origin"];
-        if (!string.IsNullOrEmpty(origin) && origin != "null") message.Headers.TryAddWithoutValidation("Origin", _target.Origin);
+        if (!string.IsNullOrEmpty(origin)) message.Headers.TryAddWithoutValidation("Origin", _target.Origin);
         var referer = request.Headers["Referer"];
         if (!string.IsNullOrEmpty(referer)) message.Headers.TryAddWithoutValidation("Referer", Unproxy(referer));
         var cookie = UpstreamCookies(cookies);
@@ -320,7 +418,13 @@ internal sealed class WebProxySession : IDisposable
         if (request.HasEntityBody && request.ContentLength64 is >= 0 and <= MaxReplayBytes)
         {
             using var buffer = new MemoryStream();
-            await request.InputStream.CopyToAsync(buffer, _cts.Token);
+            var tmp = new byte[16 * 1024];
+            int n;
+            while ((n = await request.InputStream.ReadAsync(tmp, _cts.Token)) > 0)
+            {
+                if (buffer.Length + n > MaxReplayBytes) { Fail(ctx, 413, "The request body is too large."); return; }
+                buffer.Write(tmp, 0, n);
+            }
             body = buffer.ToArray();
         }
 
@@ -348,6 +452,14 @@ internal sealed class WebProxySession : IDisposable
                     output.AppendHeader("Set-Cookie", WebRewriter.RewriteSetCookie(raw, _cookiePrefix));
                 }
             }
+            if (response.Headers.TryGetValues("Content-Security-Policy", out var csps))
+            {
+                foreach (var csp in csps)
+                {
+                    var rewritten = WebRewriter.RewriteCsp(csp, _scriptHashes);
+                    if (rewritten.Length > 0) output.AppendHeader("Content-Security-Policy", rewritten);
+                }
+            }
             if (response.Headers.Location != null)
                 output.RedirectLocation = WebRewriter.RewriteLocation(response.Headers.Location.OriginalString, _target.Origin, _proxyOrigin);
             foreach (var header in response.Headers.Concat(response.Content.Headers))
@@ -371,7 +483,30 @@ internal sealed class WebProxySession : IDisposable
             var length = response.Content.Headers.ContentLength;
             if (WebRewriter.IsRewritable(contentType) && (length == null || length <= MaxRewriteBytes))
             {
-                var bytes = await response.Content.ReadAsByteArrayAsync(_cts.Token);
+                await using var rawStream = await response.Content.ReadAsStreamAsync(_cts.Token);
+                using var ms = new MemoryStream();
+                var chunk = new byte[32 * 1024];
+                var exceeded = false;
+                int read;
+                while ((read = await rawStream.ReadAsync(chunk, _cts.Token)) > 0)
+                {
+                    if (ms.Length + read > MaxRewriteBytes)
+                    {
+                        exceeded = true;
+                        output.SendChunked = true;
+                        if (ms.Length > 0) await output.OutputStream.WriteAsync(ms.GetBuffer().AsMemory(0, (int)ms.Length), _cts.Token);
+                        await output.OutputStream.WriteAsync(chunk.AsMemory(0, read), _cts.Token);
+                        await rawStream.CopyToAsync(output.OutputStream, _cts.Token);
+                        break;
+                    }
+                    ms.Write(chunk, 0, read);
+                }
+                if (exceeded)
+                {
+                    output.Close();
+                    return;
+                }
+                var bytes = ms.ToArray();
                 var charset = response.Content.Headers.ContentType?.CharSet?.Trim('"');
                 Encoding encoding;
                 try { encoding = string.IsNullOrEmpty(charset) ? Encoding.Latin1 : Encoding.GetEncoding(charset); }

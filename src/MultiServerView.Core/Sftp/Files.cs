@@ -85,19 +85,27 @@ public static class LocalFs
         long size = 0;
         var items = 0;
         if (isDir)
-        {
-            foreach (var f in new DirectoryInfo(path).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }))
-            {
-                ct.ThrowIfCancellationRequested();
-                size += f.Length;
-                items++;
-            }
-        }
+            SumDirectory(new DirectoryInfo(path), ref size, ref items, 0, ct);
         else size = ((FileInfo)info).Length;
 
         return new FileStat(info.Name, info.FullName, isDir, info.LinkTarget != null, size, items, -1, info.Attributes.ToString(), 0, 0,
             new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero), new DateTimeOffset(info.LastAccessTimeUtc, TimeSpan.Zero));
     }, ct);
+
+    private static void SumDirectory(DirectoryInfo dir, ref long size, ref int items, int depth, CancellationToken ct)
+    {
+        if (depth > 64) return;
+        IEnumerable<FileSystemInfo> entries;
+        try { entries = dir.EnumerateFileSystemInfos("*", new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (entry.LinkTarget != null || (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+            if (entry is DirectoryInfo sub) SumDirectory(sub, ref size, ref items, depth + 1, ct);
+            else if (entry is FileInfo f) { size += f.Length; items++; }
+        }
+    }
 
     public static async Task<string> ChecksumAsync(string path, CancellationToken ct = default)
     {

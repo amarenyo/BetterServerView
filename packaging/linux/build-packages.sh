@@ -3,10 +3,15 @@
 # usage: build-packages.sh <publish-dir> <version> <out-dir>
 set -euo pipefail
 PUB=$(realpath "$1"); VER="$2"; OUT=$(realpath -m "$3")
+if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid version: $VER" >&2
+  exit 1
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 ICON=$(realpath "$HERE/../../docs/screenshots/icon.png")
 mkdir -p "$OUT"
 WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 
 # ---------------- .deb (apt installs the needed libraries by itself)
 D="$WORK/deb"
@@ -89,7 +94,7 @@ A="$WORK/MultiServerView.AppDir"
 mkdir -p "$A/usr/lib/msv"
 cp -r "$PUB"/. "$A/usr/lib/msv/"
 chmod 755 "$A/usr/lib/msv/multiserverview"
-cp "$HERE/multiserverview.desktop" "$A/multiserverview.desktop"
+sed 's|^Exec=.*|Exec=multiserverview|' "$HERE/multiserverview.desktop" > "$A/multiserverview.desktop"
 cp "$ICON" "$A/multiserverview.png"
 cat > "$A/AppRun" <<'EOF'
 #!/bin/sh
@@ -98,11 +103,12 @@ exec "$HERE/usr/lib/msv/multiserverview" "$@"
 EOF
 chmod 755 "$A/AppRun"
 TOOL="$WORK/appimagetool"
+APPIMAGETOOL_SHA256="46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
 curl -fsSL -o "$TOOL" "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage"
+echo "${APPIMAGETOOL_SHA256}  ${TOOL}" | sha256sum -c -
 chmod +x "$TOOL"
 ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream "$A" "$OUT/MultiServerView-$VER-linux-x64.AppImage"
 
 # ---------------- plain archive
 tar -C "$(dirname "$PUB")" -czf "$OUT/MultiServerView-$VER-linux-x64.tar.gz" --transform "s|^$(basename "$PUB")|multiserverview|" "$(basename "$PUB")"
 ls -la "$OUT"
-rm -rf "$WORK"

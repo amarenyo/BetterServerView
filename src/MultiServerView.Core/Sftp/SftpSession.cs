@@ -167,6 +167,25 @@ public sealed partial class SftpSession : IDisposable
     }
 
     /// <summary>Uploads a file or a whole folder (recursively) into <paramref name="remoteDir"/>.</summary>
+    private static void CollectLocal(DirectoryInfo dir, string localRoot, string remoteRoot, List<(string local, string remote, long size)> files, List<string> dirs, int depth, CancellationToken ct)
+    {
+        if (depth > 64) return;
+        foreach (var entry in dir.EnumerateFileSystemInfos("*", new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = 0 }))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (entry.LinkTarget != null || (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+            if (entry is DirectoryInfo sub)
+            {
+                dirs.Add(Combine(remoteRoot, Relative(localRoot, sub.FullName)));
+                CollectLocal(sub, localRoot, remoteRoot, files, dirs, depth + 1, ct);
+            }
+            else if (entry is FileInfo file)
+            {
+                files.Add((file.FullName, Combine(remoteRoot, Relative(localRoot, file.FullName)), file.Length));
+            }
+        }
+    }
+
     public async Task UploadAsync(string localPath, string remoteDir, Action<TransferProgress> progress, CancellationToken ct)
     {
         var client = Client;
@@ -178,12 +197,12 @@ public sealed partial class SftpSession : IDisposable
             var d = new List<string>();
             if (Directory.Exists(localPath))
             {
+                var rootInfo = new DirectoryInfo(localPath);
+                if (rootInfo.LinkTarget != null || (rootInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Refusing to upload a symbolic link folder.");
                 var rootRemote = Combine(remoteDir, name);
                 d.Add(rootRemote);
-                foreach (var sub in Directory.EnumerateDirectories(localPath, "*", SearchOption.AllDirectories))
-                    d.Add(Combine(rootRemote, Relative(localPath, sub)));
-                foreach (var file in Directory.EnumerateFiles(localPath, "*", SearchOption.AllDirectories))
-                    f.Add((file, Combine(rootRemote, Relative(localPath, file)), new FileInfo(file).Length));
+                CollectLocal(rootInfo, localPath, rootRemote, f, d, 0, ct);
             }
             else if (File.Exists(localPath)) f.Add((localPath, Combine(remoteDir, name), new FileInfo(localPath).Length));
             else throw new FileNotFoundException("File not found: " + localPath);
@@ -209,14 +228,26 @@ public sealed partial class SftpSession : IDisposable
         progress(new TransferProgress(name, total, total, true));
     }
 
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
     /// <summary>
     /// Combines <paramref name="localDir"/> and a single remote entry name and verifies the resulting path stays
-    /// strictly inside <paramref name="localDir"/> (blocks traversal, path separators and rooted names).
+    /// strictly inside <paramref name="localDir"/> (blocks traversal, path separators, trailing dots/spaces, and Windows device names).
     /// </summary>
     public static string SafeLocalChildPath(string localDir, string entryName)
     {
         if (string.IsNullOrWhiteSpace(entryName) || entryName is "." or ".."
-            || entryName.IndexOfAny(new[] { '/', '\\', '\0', ':' }) >= 0)
+            || entryName.IndexOfAny(new[] { '/', '\\', '\0', ':' }) >= 0
+            || entryName.EndsWith('.') || entryName.EndsWith(' ') || entryName.StartsWith(' '))
+            throw new InvalidOperationException("Unsafe remote file name: " + entryName);
+
+        var baseName = entryName.Split('.')[0].TrimEnd(' ');
+        if (WindowsReservedNames.Contains(baseName))
             throw new InvalidOperationException("Unsafe remote file name: " + entryName);
 
         var fullRoot = Path.GetFullPath(localDir);
@@ -233,9 +264,14 @@ public sealed partial class SftpSession : IDisposable
     private static readonly HashSet<string> BlockedExternalExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".exe", ".com", ".bat", ".cmd", ".msi", ".msp", ".msu",
-        ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1", ".psd1",
+        ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ws", ".ps1", ".psm1", ".psd1",
         ".scr", ".pif", ".lnk", ".hta", ".cpl", ".msc", ".reg", ".inf",
-        ".jar", ".dll", ".sys", ".appimage", ".desktop"
+        ".jar", ".jnlp", ".dll", ".sys", ".appimage", ".desktop",
+        ".url", ".scf", ".chm", ".sct", ".wsc", ".rdp",
+        ".appref-ms", ".application", ".msix", ".appx", ".diagcab", ".library-ms", ".searchConnector-ms", ".settingcontent-ms",
+        ".iso", ".img", ".vhd", ".vhdx",
+        ".sh", ".bash", ".command", ".run", ".py", ".pyw", ".rb", ".pl",
+        ".deb", ".rpm", ".docm", ".xlsm", ".pptm", ".html", ".htm", ".svg"
     };
 
     /// <summary>
@@ -244,7 +280,8 @@ public sealed partial class SftpSession : IDisposable
     /// </summary>
     public static bool IsBlockedExternalExtension(string fileName)
     {
-        var ext = Path.GetExtension(fileName);
+        var normalized = (fileName ?? "").TrimEnd('.', ' ');
+        var ext = Path.GetExtension(normalized);
         return !string.IsNullOrEmpty(ext) && BlockedExternalExtensions.Contains(ext);
     }
 
@@ -330,7 +367,21 @@ public sealed partial class SftpSession : IDisposable
         if (attrs.IsDirectory) throw new InvalidOperationException("A folder cannot be edited.");
         if (attrs.Size > MaxEditBytes) throw new InvalidOperationException($"The file is larger than {MaxEditBytes / (1024 * 1024)} MB - please download it instead.");
 
-        var bytes = client.ReadAllBytes(path);
+        byte[] bytes;
+        using (var stream = client.OpenRead(path))
+        using (var ms = new MemoryStream())
+        {
+            var buf = new byte[32 * 1024];
+            int read;
+            while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (ms.Length + read > MaxEditBytes)
+                    throw new InvalidOperationException($"The file is larger than {MaxEditBytes / (1024 * 1024)} MB - please download it instead.");
+                ms.Write(buf, 0, read);
+            }
+            bytes = ms.ToArray();
+        }
         if (Array.IndexOf(bytes, (byte)0) >= 0) throw new InvalidOperationException("This is not a text file (it contains binary data).");
 
         var hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;

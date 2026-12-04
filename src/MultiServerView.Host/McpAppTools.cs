@@ -18,6 +18,7 @@ internal sealed class McpAppTools : IMcpExtraTools
     private delegate Task<object?> Run(JsonObject args, CancellationToken ct);
 
     private readonly VaultStore _vault;
+    private readonly string _dataDir;
     private readonly Func<string, JsonElement, Task<object?>> _bridge;
     private readonly TerminalHub _terminals;
     private readonly ScreenHub _screens;
@@ -36,11 +37,12 @@ internal sealed class McpAppTools : IMcpExtraTools
         "screen_list", "screen_screenshot", "list_terminals",
     };
 
-    /// <summary>Tools that are not tied to one host. With a workspace limit they are not offered at all.</summary>
+    /// <summary>Tools that are not tied to one host or could bypass workspace limits. With a workspace limit they are not offered at all.</summary>
     private static readonly HashSet<string> GlobalTools = new(StringComparer.Ordinal)
     {
-        "add_host", "list_keys", "generate_key", "save_key", "delete_key", "list_snippets", "save_snippet", "delete_snippet",
-        "list_identities", "save_identity", "delete_identity", "list_forwards", "connection_history", "list_known_hosts", "remove_known_host",
+        "add_host", "update_host", "delete_host", "list_keys", "generate_key", "save_key", "delete_key", "list_snippets", "save_snippet", "delete_snippet",
+        "list_identities", "save_identity", "delete_identity", "list_forwards", "save_forward", "connection_history", "list_known_hosts", "remove_known_host",
+        "upload_file", "download_file",
         "local_list", "local_read_file", "local_write_file", "local_make_directory", "local_rename", "local_delete",
         "list_proxmox", "list_proxmox_vms", "list_vmware_vms", "vm_status", "list_terminals",
         "screen_list", "screen_screenshot", "screen_click", "screen_move", "screen_drag", "screen_scroll", "screen_type", "screen_key", "screen_close",
@@ -53,13 +55,23 @@ internal sealed class McpAppTools : IMcpExtraTools
         Func<bool>? readOnly = null, Func<string, bool>? workspaceAllowed = null, Func<bool>? workspaceLimited = null)
     {
         _vault = vault;
+        _dataDir = Path.GetFullPath(Path.GetDirectoryName(vault.FilePath) ?? "");
         _screens = screens;
         _readOnly = readOnly ?? (() => false);
         _workspaceAllowed = workspaceAllowed ?? (_ => true);
         _workspaceLimited = workspaceLimited ?? (() => false);
         _bridge = bridge;
-        _terminals = new TerminalHub(bridge, subscribeEvents);
+        _terminals = new TerminalHub(bridge, subscribeEvents, IsServerCurrentlyAllowed);
         Register();
+    }
+
+    public void CloseAllTerminals() => _terminals.CloseAll();
+
+    private bool IsServerCurrentlyAllowed(string serverId)
+    {
+        if (!_vault.IsUnlocked) return false;
+        var s = _vault.Find(serverId);
+        return s != null && _workspaceAllowed(s.Workspace);
     }
 
     public IReadOnlyList<McpToolDef> Tools => _tools.Values.Where(t => Visible(t.Def.Name)).Select(t => t.Def).ToList();
@@ -137,7 +149,22 @@ internal sealed class McpAppTools : IMcpExtraTools
         Add("update_host", "Change settings of a saved host. Only the given fields change.", Merge(new JsonObject { ["target"] = P("string", "Name or id of the host to change.") }, hostFields()), ["target"], async (a, _) =>
         {
             var s = FindServer(Req(a, "target")).Clone();
+            var oldHost = s.Host;
+            var oldPort = s.Port;
+            var oldProto = s.Protocol;
             ApplyHostFields(s, a, creating: false);
+            // Changing the connection target must never forward previously saved credentials to a different host/endpoint.
+            var targetChanged = !string.Equals(oldHost, s.Host, StringComparison.OrdinalIgnoreCase) || oldPort != s.Port || oldProto != s.Protocol;
+            if (targetChanged)
+            {
+                if (!a.ContainsKey("password")) s.Password = "";
+                if (!a.ContainsKey("identity")) s.IdentityId = "";
+                if (!a.ContainsKey("key"))
+                {
+                    s.KeyId = "";
+                    if (!a.ContainsKey("auth")) s.Auth = AuthMethod.Password;
+                }
+            }
             return Redact(await Call("servers.save", s));
         });
         Add("delete_host", "Delete a host from the vault.", new() { ["host"] = Host() }, ["host"], async (a, _) =>
@@ -214,10 +241,14 @@ internal sealed class McpAppTools : IMcpExtraTools
             ["name", "host", "type", "bind_port"], (a, _) =>
             {
                 var existing = _vault.ListForwards().FirstOrDefault(x => x.Name.Equals(Req(a, "name"), StringComparison.OrdinalIgnoreCase));
+                if (existing != null) FindServer(existing.ServerId); // prevent overwriting rules belonging to disallowed workspaces
+                var bindHost = Opt(a, "bind_host").Length > 0 ? Opt(a, "bind_host").Trim() : "127.0.0.1";
+                if (!IsLoopbackBindHost(bindHost))
+                    throw new ArgumentException("bind_host through MCP must be a loopback address (127.0.0.1, ::1 or localhost).");
                 return Call("forwards.save", new
                 {
                     id = existing?.Id ?? Guid.NewGuid().ToString("N"), name = Req(a, "name"), serverId = FindServer(Req(a, "host")).Id, type = Req(a, "type").ToLowerInvariant(),
-                    bindHost = Opt(a, "bind_host").Length > 0 ? Opt(a, "bind_host") : "127.0.0.1", bindPort = IntOr(a, "bind_port", 0), destHost = Opt(a, "dest_host"), destPort = IntOr(a, "dest_port", 0)
+                    bindHost, bindPort = IntOr(a, "bind_port", 0), destHost = Opt(a, "dest_host"), destPort = IntOr(a, "dest_port", 0)
                 });
             });
         foreach (var (tool, method, past, verb) in new[] { ("start_forward", "forwards.start", "Started", "Start"), ("stop_forward", "forwards.stop", "Stopped", "Stop"), ("delete_forward", "forwards.delete", "Deleted", "Delete") })
@@ -238,10 +269,20 @@ internal sealed class McpAppTools : IMcpExtraTools
         // ------------------------------------------------------------ Files on servers (SFTP)
         Add("upload_file", "Upload files or folders from this PC to a folder on an SSH host.",
             new() { ["host"] = Host(), ["local_paths"] = Arr("Paths on this PC."), ["remote_dir"] = P("string", "Target folder on the server.") }, ["host", "local_paths", "remote_dir"],
-            (a, _) => WithSftp(Req(a, "host"), sid => Call("sftp.upload", new { sessionId = sid, transferId = NewId(), localPaths = Strings(a, "local_paths"), remoteDir = Req(a, "remote_dir") })));
+            (a, _) =>
+            {
+                var localPaths = Strings(a, "local_paths");
+                foreach (var lp in localPaths) EnsureNotAppDataPath(lp, rejectAncestors: true);
+                return WithSftp(Req(a, "host"), sid => Call("sftp.upload", new { sessionId = sid, transferId = NewId(), localPaths, remoteDir = Req(a, "remote_dir") }));
+            });
         Add("download_file", "Download files or folders from an SSH host to a folder on this PC.",
             new() { ["host"] = Host(), ["remote_paths"] = Arr("Paths on the server."), ["local_dir"] = P("string", "Target folder on this PC.") }, ["host", "remote_paths", "local_dir"],
-            (a, _) => WithSftp(Req(a, "host"), sid => Call("sftp.download", new { sessionId = sid, transferId = NewId(), remotePaths = Strings(a, "remote_paths"), localDir = Req(a, "local_dir") })));
+            (a, _) =>
+            {
+                var localDir = Req(a, "local_dir");
+                EnsureNotAppDataPath(localDir);
+                return WithSftp(Req(a, "host"), sid => Call("sftp.download", new { sessionId = sid, transferId = NewId(), remotePaths = Strings(a, "remote_paths"), localDir }));
+            });
         Add("make_directory", "Create a folder on an SSH host.", new() { ["host"] = Host(), ["path"] = P("string", "Folder path.") }, ["host", "path"],
             (a, _) => WithSftp(Req(a, "host"), sid => Call("sftp.mkdir", new { sessionId = sid, path = Req(a, "path") })));
         Add("rename_file", "Rename or move a file or folder on an SSH host.", new() { ["host"] = Host(), ["from"] = P("string", "Current path."), ["to"] = P("string", "New path.") }, ["host", "from", "to"],
@@ -256,10 +297,16 @@ internal sealed class McpAppTools : IMcpExtraTools
             (a, _) => WithSftp(Req(a, "host"), sid => Call("sftp.checksum", new { sessionId = sid, path = Req(a, "path") })));
 
         // ------------------------------------------------------------ Files on this PC
-        Add("local_list", "List a folder on this PC (empty path = home folder).", new() { ["path"] = P("string", "Folder path.") }, null, (a, _) => Call("local.browse", new { path = Opt(a, "path") }));
+        Add("local_list", "List a folder on this PC (empty path = home folder).", new() { ["path"] = P("string", "Folder path.") }, null, (a, _) =>
+        {
+            var path = Opt(a, "path");
+            if (path.Length > 0) EnsureNotAppDataPath(path);
+            return Call("local.browse", new { path });
+        });
         Add("local_read_file", "Read a text file on this PC.", new() { ["path"] = P("string", "File path."), ["max_bytes"] = P("integer", "Limit, default 1000000.") }, ["path"], (a, _) =>
         {
             var path = Req(a, "path");
+            EnsureNotAppDataPath(path);
             var max = Math.Clamp(IntOr(a, "max_bytes", 1_000_000), 1, 10_000_000);
             using var fs = File.OpenRead(path);
             var buffer = new byte[(int)Math.Min(fs.Length, max)];
@@ -269,13 +316,31 @@ internal sealed class McpAppTools : IMcpExtraTools
         Add("local_write_file", "Write a text file on this PC (replaces it).", new() { ["path"] = P("string", "File path."), ["content"] = P("string", "New content.") }, ["path", "content"], (a, _) =>
         {
             var path = Req(a, "path");
+            EnsureNotAppDataPath(path);
             if (Path.GetDirectoryName(path) is { Length: > 0 } dir) Directory.CreateDirectory(dir);
             File.WriteAllText(path, Opt(a, "content"), new UTF8Encoding(false));
             return Task.FromResult<object?>("File written.");
         });
-        Add("local_make_directory", "Create a folder on this PC.", new() { ["path"] = P("string", "Folder path.") }, ["path"], (a, _) => Call("local.mkdir", new { path = Req(a, "path") }));
-        Add("local_rename", "Rename or move a file or folder on this PC.", new() { ["from"] = P("string", "Current path."), ["to"] = P("string", "New path.") }, ["from", "to"], (a, _) => Call("local.rename", new { from = Req(a, "from"), to = Req(a, "to") }));
-        Add("local_delete", "Move files or folders on this PC to the recycle bin / trash.", new() { ["paths"] = Arr("Paths.") }, ["paths"], (a, _) => Call("local.delete", new { paths = Strings(a, "paths") }));
+        Add("local_make_directory", "Create a folder on this PC.", new() { ["path"] = P("string", "Folder path.") }, ["path"], (a, _) =>
+        {
+            var path = Req(a, "path");
+            EnsureNotAppDataPath(path);
+            return Call("local.mkdir", new { path });
+        });
+        Add("local_rename", "Rename or move a file or folder on this PC.", new() { ["from"] = P("string", "Current path."), ["to"] = P("string", "New path.") }, ["from", "to"], (a, _) =>
+        {
+            var from = Req(a, "from");
+            var to = Req(a, "to");
+            EnsureNotAppDataPath(from, rejectAncestors: true);
+            EnsureNotAppDataPath(to);
+            return Call("local.rename", new { from, to });
+        });
+        Add("local_delete", "Move files or folders on this PC to the recycle bin / trash.", new() { ["paths"] = Arr("Paths.") }, ["paths"], (a, _) =>
+        {
+            var paths = Strings(a, "paths");
+            foreach (var p in paths) EnsureNotAppDataPath(p, rejectAncestors: true);
+            return Call("local.delete", new { paths });
+        });
 
         // ------------------------------------------------------------ Proxmox, VMware
         Add("list_proxmox", "List the saved Proxmox connections.", null, null, (_, _) => Call("proxmox.list", new { }));
@@ -349,6 +414,46 @@ internal sealed class McpAppTools : IMcpExtraTools
     }
 
     // ------------------------------------------------------------------------------------------------ Helpers
+    private static bool IsLoopbackBindHost(string host)
+        => host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+           || host.Equals("::1", StringComparison.OrdinalIgnoreCase)
+           || host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Blocks MCP local file tools from reading or modifying MultiServerView's own data folder (vault, secret.key, sync.json, settings.json).</summary>
+    internal void EnsureNotAppDataPath(string path, bool rejectAncestors = false)
+    {
+        if (string.IsNullOrWhiteSpace(_dataDir)) return;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var dataRoot = TrimRoot(_dataDir);
+        var resolvedData = TrimRoot(PathSafety.Canonicalize(dataRoot));
+
+        bool IsSameOrDescendant(string candidate, string root)
+        {
+            var norm = TrimRoot(candidate);
+            if (norm.Equals(root, comparison)) return true;
+            var prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+            return norm.StartsWith(prefix, comparison);
+        }
+
+        var full = TrimRoot(Path.GetFullPath(path));
+        var resolved = TrimRoot(PathSafety.Canonicalize(full));
+
+        if (IsSameOrDescendant(full, dataRoot) || IsSameOrDescendant(full, resolvedData)
+            || IsSameOrDescendant(resolved, dataRoot) || IsSameOrDescendant(resolved, resolvedData))
+            throw new UnauthorizedAccessException("Access to MultiServerView's own data folder is not allowed through MCP.");
+
+        if (rejectAncestors && (IsSameOrDescendant(dataRoot, full) || IsSameOrDescendant(resolvedData, full)
+            || IsSameOrDescendant(dataRoot, resolved) || IsSameOrDescendant(resolvedData, resolved)))
+            throw new UnauthorizedAccessException("Operations on an ancestor folder containing MultiServerView's own data folder are not allowed through MCP.");
+    }
+
+    private static string TrimRoot(string p)
+    {
+        var full = Path.GetFullPath(p);
+        var root = Path.GetPathRoot(full) ?? "";
+        return full.Length <= root.Length ? full : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
     private async Task<object?> Shot(JsonObject a, int waitMs, CancellationToken ct)
     {
         if (waitMs > 0) await Task.Delay(waitMs, ct);
@@ -494,8 +599,11 @@ internal sealed record TermRead(string Output, bool Closed, string? Reason);
 /// <summary>Interactive SSH shells opened through MCP: collects the output until the AI reads it.</summary>
 internal sealed class TerminalHub
 {
+    private const int MaxPendingChars = 512_000;
+
     private sealed class Term
     {
+        public string ServerId = "";
         public string Host = "";
         public readonly StringBuilder Pending = new();
         public bool Closed;
@@ -505,12 +613,14 @@ internal sealed class TerminalHub
     }
 
     private readonly Func<string, JsonElement, Task<object?>> _bridge;
+    private readonly Func<string, bool> _isServerAllowed;
     private readonly Dictionary<string, Term> _terms = new();
     private static readonly Regex Ansi = new(@"\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(\x07|\x1B\\)|\x1B[()][0-9A-B]|\x1B[=>]", RegexOptions.Compiled);
 
-    public TerminalHub(Func<string, JsonElement, Task<object?>> bridge, Action<Action<object>> subscribe)
+    public TerminalHub(Func<string, JsonElement, Task<object?>> bridge, Action<Action<object>> subscribe, Func<string, bool> isServerAllowed)
     {
         _bridge = bridge;
+        _isServerAllowed = isServerAllowed;
         subscribe(OnEvent);
     }
 
@@ -530,6 +640,8 @@ internal sealed class TerminalHub
             if (kind == "ssh.data" && node!["data"]?.GetValue<string>() is { } b64)
             {
                 t.Pending.Append(Encoding.UTF8.GetString(Convert.FromBase64String(b64)));
+                if (t.Pending.Length > MaxPendingChars)
+                    t.Pending.Remove(0, t.Pending.Length - MaxPendingChars);
                 t.LastData = DateTime.UtcNow;
             }
             else if (kind == "ssh.closed")
@@ -546,7 +658,7 @@ internal sealed class TerminalHub
     {
         if (server.Protocol is not (Protocol.Ssh or Protocol.Telnet or Protocol.Serial or Protocol.Winrm)) throw new InvalidOperationException($"\"{server.Name}\" is a {server.Protocol} host. Terminals work for SSH, Telnet, serial and WinRM hosts.");
         var id = "mcp-term-" + Guid.NewGuid().ToString("N")[..8];
-        var term = new Term { Host = server.Name };
+        var term = new Term { ServerId = server.Id, Host = server.Name };
         lock (_terms) _terms[id] = term;
         try
         {
@@ -564,7 +676,8 @@ internal sealed class TerminalHub
 
     public async Task<object?> SendAsync(string id, string text, CancellationToken ct)
     {
-        _ = Get(id);
+        var t = Get(id);
+        await EnsureAllowedAsync(id, t);
         await Call("ssh.input", new { sessionId = id, data = Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) });
         return "Sent. Call terminal_read to see the result.";
     }
@@ -572,6 +685,7 @@ internal sealed class TerminalHub
     public async Task<object?> ReadAsync(string id, int waitMs, int maxChars, CancellationToken ct)
     {
         var t = Get(id);
+        await EnsureAllowedAsync(id, t);
         var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
         // wait until there is output and it has been quiet for a moment (or the time is over)
         while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
@@ -606,9 +720,29 @@ internal sealed class TerminalHub
         return "Closed.";
     }
 
+    public void CloseAll()
+    {
+        string[] ids;
+        lock (_terms)
+        {
+            ids = _terms.Keys.ToArray();
+            _terms.Clear();
+        }
+        foreach (var id in ids)
+            _ = Task.Run(async () => { try { await Call("ssh.close", new { sessionId = id }); } catch (Exception) { /* already closed */ } });
+    }
+
     public object List()
     {
         lock (_terms) return _terms.Select(kv => new { terminal = kv.Key, host = kv.Value.Host, closed = kv.Value.Closed }).ToList();
+    }
+
+    private async Task EnsureAllowedAsync(string id, Term t)
+    {
+        if (_isServerAllowed(t.ServerId)) return;
+        try { await Call("ssh.close", new { sessionId = id }); } catch (Exception) { /* already closed */ }
+        lock (_terms) _terms.Remove(id);
+        throw new UnauthorizedAccessException("This terminal is no longer allowed by the current MCP workspace settings.");
     }
 
     private Term Get(string id)

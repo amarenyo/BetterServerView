@@ -187,7 +187,10 @@ public sealed class FolderRemote : ISyncRemote, IConflictAware
         var temp = Path.Combine(_folder, $".{FileName}.{Guid.NewGuid():N}.tmp");
         try
         {
-            await File.WriteAllBytesAsync(temp, blob, ct);
+            var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, Options = FileOptions.Asynchronous };
+            if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            await using (var fs = new FileStream(temp, opts))
+                await fs.WriteAsync(blob, ct);
             File.Move(temp, FilePath, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

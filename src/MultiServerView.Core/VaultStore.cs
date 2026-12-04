@@ -65,7 +65,15 @@ public sealed class VaultStore
             {
                 var blob = File.ReadAllBytes(_path);
                 var plain = VaultCrypto.Open(blob, password, out var key);
-                _data = JsonSerializer.Deserialize<VaultData>(plain, Json.Options) ?? new VaultData();
+                try
+                {
+                    _data = JsonSerializer.Deserialize<VaultData>(plain, Json.Options) ?? new VaultData();
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(plain);
+                }
+                if (_key != null) CryptographicOperations.ZeroMemory(_key.Key);
                 _key = key;
             }
             catch (AuthenticationTagMismatchException)
@@ -99,12 +107,15 @@ public sealed class VaultStore
             Data();
             try
             {
-                VaultCrypto.Open(File.ReadAllBytes(_path), oldPassword, out _);
+                var plain = VaultCrypto.Open(File.ReadAllBytes(_path), oldPassword, out var checkedKey);
+                CryptographicOperations.ZeroMemory(plain);
+                CryptographicOperations.ZeroMemory(checkedKey.Key);
             }
             catch (AuthenticationTagMismatchException)
             {
                 throw new WrongPasswordException();
             }
+            if (_key != null) CryptographicOperations.ZeroMemory(_key.Key);
             _key = VaultCrypto.Derive(newPassword);
             Save();
         }
@@ -118,7 +129,9 @@ public sealed class VaultStore
             Data();
             try
             {
-                VaultCrypto.Open(File.ReadAllBytes(_path), password, out _);
+                var plain = VaultCrypto.Open(File.ReadAllBytes(_path), password, out var checkedKey);
+                CryptographicOperations.ZeroMemory(plain);
+                CryptographicOperations.ZeroMemory(checkedKey.Key);
             }
             catch (AuthenticationTagMismatchException)
             {
@@ -176,6 +189,7 @@ public sealed class VaultStore
         lock (_gate)
         {
             Data();
+            if (_key != null && !ReferenceEquals(_key, key)) CryptographicOperations.ZeroMemory(_key.Key);
             _key = key;
             _data = data;
             Save();
@@ -212,6 +226,7 @@ public sealed class VaultStore
         lock (_gate)
         {
             var backup = BackupLocal();
+            if (_key != null) CryptographicOperations.ZeroMemory(_key.Key);
             _data = null;
             _key = null;
             WriteAtomic(blob);
@@ -230,6 +245,7 @@ public sealed class VaultStore
             var backup = _path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
             for (var n = 1; File.Exists(backup); n++) backup = _path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + n; // never overwrite an older backup
             File.Copy(_path, backup, overwrite: false);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(backup, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             var dir = Path.GetDirectoryName(_path)!;
             var old = Directory.GetFiles(dir, Path.GetFileName(_path) + ".bak-*").OrderByDescending(f => f, StringComparer.Ordinal).Skip(10);
             foreach (var f in old)
@@ -773,7 +789,9 @@ public sealed class VaultStore
         lock (_gate)
         {
             var data = Data();
-            return VaultCrypto.Seal(JsonSerializer.SerializeToUtf8Bytes(data, Json.Options), _key!);
+            var plain = JsonSerializer.SerializeToUtf8Bytes(data, Json.Options);
+            try { return VaultCrypto.Seal(plain, _key!); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
         }
     }
 
@@ -786,15 +804,9 @@ public sealed class VaultStore
             Data();
             key = _key!;
         }
-        try
-        {
-            var plain = VaultCrypto.OpenWithKey(blob, key);
-            return JsonSerializer.Deserialize<VaultData>(plain, Json.Options) ?? new VaultData();
-        }
-        catch (AuthenticationTagMismatchException)
-        {
-            throw new VaultMismatchException();
-        }
+        var plain = VaultCrypto.OpenWithKey(blob, key);
+        try { return JsonSerializer.Deserialize<VaultData>(plain, Json.Options) ?? new VaultData(); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
     /// <summary>Applies a merged state (sync). Does not raise Changed.</summary>
@@ -823,14 +835,28 @@ public sealed class VaultStore
     private void WriteAtomic(byte[] blob)
     {
         var dir = Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+            if (!OperatingSystem.IsWindows() && !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), StringComparison.Ordinal))
+                try { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* best effort on non-owned dir */ }
+        }
 
-        // Write atomically: temp file first, then replace - so nothing is lost on a crash.
-        var tmp = _path + ".tmp";
-        var opts = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None };
+        // Write atomically: exclusive random temp file first, then replace - so nothing is lost on a crash.
+        var tmp = _path + ".tmp." + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        using (var fs = new FileStream(tmp, opts)) fs.Write(blob);
-        File.Move(tmp, _path, overwrite: true);
+        try
+        {
+            using (var fs = new FileStream(tmp, opts)) fs.Write(blob);
+            File.Move(tmp, _path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* ignore cleanup failure */ }
+            throw;
+        }
     }
 }
 
