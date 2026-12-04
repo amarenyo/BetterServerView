@@ -18,6 +18,11 @@ public sealed class SshTerminalSession : ITerminalSession
     private SshClient? _client;
     private ShellStream? _shell;
     private int _closedRaised;
+    /// <summary>
+    /// SSH.NET does not report a connection that the server (or a firewall) closed cleanly: the shell then looks alive
+    /// forever and every key is lost. A light check every five seconds notices it.
+    /// </summary>
+    private Timer? _watch;
 
     /// <summary>New output from the server.</summary>
     public event Action<byte[]>? Data;
@@ -68,6 +73,24 @@ public sealed class SshTerminalSession : ITerminalSession
         _shell.Closed += (_, _) => RaiseClosed(null);
         _shell.ErrorOccurred += (_, e) => RaiseClosed(e.Exception.Message);
         client.ErrorOccurred += (_, e) => RaiseClosed(e.Exception.Message);
+        _watch = new Timer(_ => Watch(), null, WatchInterval, WatchInterval);
+    }
+
+    private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(5);
+
+    private void Watch()
+    {
+        if (_client is not { } c || Volatile.Read(ref _closedRaised) != 0) return;
+        try
+        {
+            // IsConnected can stay true after the server went away; sending a keep-alive fails then
+            if (!c.IsConnected) RaiseClosed("the connection was lost");
+            else c.SendKeepAlive();
+        }
+        catch (Exception ex) when (ex is SshException or ObjectDisposedException or InvalidOperationException or IOException or System.Net.Sockets.SocketException)
+        {
+            RaiseClosed("the connection was lost");
+        }
     }
 
     public void Write(byte[] data)
@@ -99,6 +122,8 @@ public sealed class SshTerminalSession : ITerminalSession
 
     public void Dispose()
     {
+        try { _watch?.Dispose(); } catch { /* does not matter during cleanup */ }
+        _watch = null;
         try { _shell?.Dispose(); } catch { /* does not matter during cleanup */ }
         try { _client?.Dispose(); } catch { /* does not matter during cleanup */ }
         try { _tunnel?.Dispose(); } catch { /* does not matter during cleanup */ }

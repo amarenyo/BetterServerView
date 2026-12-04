@@ -1125,10 +1125,14 @@ public sealed class Bridge : IDisposable
         session.Closed += reason =>
         {
             pump.Flush();
-            if (_ssh.TryRemove(sessionId, out var gone) && ReferenceEquals(gone, pump)) pump.Dispose();
+            // Tell the UI first: disposing the connection from inside its own event can block (SSH.NET waits for the
+            // thread that raised it), and then the tab would never learn that it is disconnected.
+            var mine = _ssh.TryGetValue(sessionId, out var current) && ReferenceEquals(current, pump);
+            if (mine) _ssh.TryRemove(new KeyValuePair<string, SshPump>(sessionId, pump));
             _history.End(hid, reason == null, reason ?? "");
             _sshHistory.TryRemove(new KeyValuePair<string, string>(sessionId, hid));
             _emit(new { @event = "ssh.closed", sessionId, reason });
+            if (mine) _ = Task.Run(pump.Dispose);
         };
 
         if (_ssh.TryGetValue(sessionId, out var prev) && !ReferenceEquals(prev, pump)) prev.Dispose();
@@ -1167,8 +1171,9 @@ public sealed class Bridge : IDisposable
         session.Closed += reason =>
         {
             pump.Flush();
-            if (_ssh.TryRemove(new KeyValuePair<string, SshPump>(sessionId, pump))) pump.Dispose();
+            var mine = _ssh.TryRemove(new KeyValuePair<string, SshPump>(sessionId, pump));
             _emit(new { @event = "ssh.closed", sessionId, reason });
+            if (mine) _ = Task.Run(pump.Dispose);
         };
         _ssh[sessionId] = pump;
         try

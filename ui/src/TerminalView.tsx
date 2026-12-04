@@ -11,10 +11,20 @@ import { PasswordPrompt, isAuthError, type Credentials } from './PasswordPrompt'
 import type { Server, SessionStatus } from './types';
 
 
-/** Leaves the screen content alone, but turns off every input mode a remote program may have left on. */
-const RESET_MODES =
-  '\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l' + // mouse + focus reports
-  '\x1b[?2004l\x1b[?1l\x1b>\x1b[?1049l\x1b[?25h\x1b[r\x1b[0m'; // bracketed paste, cursor keys, keypad, full-screen buffer, cursor, scroll region, colours
+/**
+ * Turns off every input mode a remote program may have left on (mouse tracking of tmux/htop/Claude Code, ...), so the
+ * next session does not get "35;171;12M" for every mouse move. Leaves the screen content and the cursor where they are.
+ */
+function resetModes(term: Terminal) {
+  const fullScreen = term.buffer.active.type === 'alternate';
+  term.write(
+    '\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l' + // mouse + focus reports
+      '\x1b[?2004l\x1b[?1l\x1b>' + // bracketed paste, cursor keys, keypad
+      (fullScreen ? '\x1b[?1049l' : '') + // back from the full-screen buffer (only then: it also restores the cursor)
+      '\x1b7\x1b[r\x1b8' + // whole screen scrolls again (resetting the region moves the cursor home: save/restore it)
+      '\x1b[?25h\x1b[0m', // cursor visible, normal colours
+  );
+}
 
 /**
  * An SSH terminal (xterm.js). Stays mounted as long as the tab is open - even when you switch to
@@ -125,11 +135,14 @@ export function TerminalView({
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       const k = ev.key.toLowerCase();
+      // preventDefault: otherwise the browser also runs its own copy/paste and the text arrives twice (Linux)
       if (ev.ctrlKey && ev.shiftKey && k === 'c') {
+        ev.preventDefault();
         copySelection();
         return false;
       }
       if (ev.ctrlKey && ev.shiftKey && k === 'v') {
+        ev.preventDefault();
         void paste();
         return false;
       }
@@ -227,7 +240,7 @@ export function TerminalView({
       else if (e.event === 'ssh.info') term.writeln(`\x1b[2m${e.message}\x1b[0m`);
       else if (e.event === 'ssh.closed') {
         setStatus('closed');
-        term.write(RESET_MODES);
+        resetModes(term);
         term.writeln(`\r\n\x1b[33m● Disconnected${e.reason ? ` (${e.reason})` : ''}. Press Enter to reconnect.\x1b[0m`);
       }
     });
@@ -282,7 +295,7 @@ export function TerminalView({
 
     // Modes the previous program switched on (mouse tracking of tmux/htop, ...) must not survive into the new session:
     // otherwise every mouse move is typed into the new shell as "35;171;12M"
-    term.write(RESET_MODES);
+    resetModes(term);
     if (reconnectKey > 0) term.writeln('\x1b[2m────────── new connection ──────────\x1b[0m');
     term.writeln(
       server.protocol === 'local'
@@ -316,7 +329,12 @@ export function TerminalView({
       .then(() => {
         if (cancelled) return;
         setStatus('connected');
-        if (activeRef.current) term.focus();
+        // a fresh, empty input field: WebKit (Linux) sometimes keeps the old one in a state where no key arrives
+        if (activeRef.current) {
+          term.textarea?.blur();
+          if (term.textarea) term.textarea.value = '';
+          term.focus();
+        }
         // Report the size once more to be safe (the layout may have changed while connecting)
         void api.sshResize(tabId, term.cols, term.rows).catch(() => undefined);
       })
