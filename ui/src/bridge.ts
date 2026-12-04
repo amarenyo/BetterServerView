@@ -517,6 +517,8 @@ async function callMock(method: string, params: any): Promise<unknown> {
       setTimeout(() => dispatch({ event: 'ssh.recording', sessionId: params.sessionId, path, saved: path ? null : 'C:\\Users\\demo\\Documents\\MultiServerView\\Recordings\\demo.log' }), 0);
       return { path };
     }
+    case 'knownhosts.import':
+      return { added: 0, alreadyKnown: 0, conflicts: 0, skipped: 0, hashed: 0 };
     case 'ssh.showRecordFolder':
       return null;
     case 'ssh.recordFolder':
@@ -1105,6 +1107,9 @@ export const api = {
   sshRecord: (sessionId: string, on: boolean) => call<{ path: string | null }>('ssh.record', { sessionId, on }),
   /** The folder recordings go to (the default one if none is set). */
   sshRecordFolder: () => call<{ path: string }>('ssh.recordFolder'),
+  /** Takes over host keys from an OpenSSH known_hosts file (text of a chosen file, or ~/.ssh/known_hosts). */
+  knownHostsImport: (text?: string) =>
+    call<{ added: number; alreadyKnown: number; conflicts: number; skipped: number; hashed: number }>('knownhosts.import', { text: text ?? '' }),
   /** Creates the recordings folder if needed and shows it in the file manager. */
   sshShowRecordFolder: () => call<void>('ssh.showRecordFolder'),
   mcpStatus: () => call<{ running: boolean; error: string | null }>('mcp.status'),

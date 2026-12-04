@@ -56,6 +56,8 @@ A two-pane file browser in the style of WinSCP. The left pane works on your PC t
 
 - **Jump hosts:** chain one or more SSH hosts for SSH, SFTP, tunnels, VNC, RDP and web hosts.
 - **Port forwarding:** local (`-L`), remote (`-R`) and SOCKS5 (`-D`), start and stop with one click.
+- **Session recording:** the *Rec* button of a terminal writes what it shows into a text file (no colours or control codes), or *Settings → Session recording* records every session automatically. Files go to `Documents/MultiServerView/Recordings` or a folder you choose. Typed passwords are not in them, but everything the server prints is.
+- **Dropped connections:** a connection that breaks (network gone, server restarted) shows *Disconnected* at once; Enter reconnects, and modes the old session left on (mouse tracking of tmux, htop or Claude Code) are switched off, so the mouse does not type "35;171;12M" into the new shell.
 - **Split view:** pull a terminal tab down into the window and drop it on the left or right half: it stands beside the terminal on screen (if you pull the tab you are looking at, beside the one you used before). Pull more tabs in to add them. The sessions keep running; nothing reconnects. A button on each pane gives it its own tab again. With broadcast you type once and send to all.
 - **Virtual machine control:** hosts imported from Proxmox or VMware show a status dot. A small power button starts, shuts down, restarts, suspends or force-stops the VM.
 
@@ -71,7 +73,7 @@ A two-pane file browser in the style of WinSCP. The left pane works on your PC t
 - **Wake-on-LAN:** enter a MAC address in the host details, then right-click the host and choose *Wake up*. It works in your own network.
 - **Several hosts at once:** Ctrl+click or *Select*, then give them the same SSH key, identity or user name and password, move them to a workspace or delete them.
 - **Signing in:** when a login is missing or fails, you can enter a password or pick an SSH key, and save it for the host.
-- **Known hosts and history:** review and reset stored host keys (one by one or all at once), and see your connection history (local only, no passwords).
+- **Known hosts and history:** review and reset stored host keys (one by one or all at once), import the ones OpenSSH already knows (`~/.ssh/known_hosts` or any known_hosts file; hashed entries are matched to your hosts, a host you already trust with another key is never overwritten), and see your connection history (local only, no passwords).
 
 ## Import
 

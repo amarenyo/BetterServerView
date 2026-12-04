@@ -65,6 +65,7 @@ MultiServerView is a desktop app for people who jump between many machines: home
 - **Jump hosts**, chained if needed, for SSH, SFTP, tunnels, VNC, RDP and web pages
 - **Port forwarding**: local (`-L`), remote (`-R`) and SOCKS5 (`-D`)
 - **Split view:** pull a terminal tab into the window to put terminals side by side, plus broadcast to type into all of them
+- **Session recording:** a Rec button per terminal (or every session automatically) writes plain text logs
 - **VM power control** for hosts imported from Proxmox or VMware, with a status dot
 - **Snippets** with `{{variables}}`, reusable identities, SSH key generator and one-click key install
 
@@ -75,7 +76,7 @@ MultiServerView is a desktop app for people who jump between many machines: home
 - Status dots show which hosts answer (can be switched off in the settings), and sleeping machines can be woken with Wake-on-LAN
 - Web addresses need not be exact: the app finds out whether it is http or https, and which port
 - Drag hosts into your own order, and select several to set their SSH key or login, move or delete them
-- Favorites, groups, OS logos, light and dark theme, known hosts and connection history
+- Favorites, groups, OS logos, light and dark theme, known hosts (with import from `~/.ssh/known_hosts`) and connection history
 
 ### Bring your hosts with you
 

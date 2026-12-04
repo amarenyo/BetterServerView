@@ -728,10 +728,47 @@ public sealed class VaultStore
                 changed = true;
                 result = HostKeyTrust.NewlyTrusted;
             }
-            else result = known == fingerprint ? HostKeyTrust.Trusted : HostKeyTrust.Mismatch;
+            else result = KnownFingerprints(known).Contains(fingerprint) ? HostKeyTrust.Trusted : HostKeyTrust.Mismatch;
         }
         if (changed) Changed?.Invoke();
         return result;
+    }
+
+    /// <summary>
+    /// One host can have several trusted keys (imported from known_hosts: ed25519, ecdsa, rsa - the server decides which
+    /// one it shows). They are stored separated by spaces.
+    /// </summary>
+    public static string[] KnownFingerprints(string stored) => stored.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+    /// <summary>
+    /// Takes over host keys from an OpenSSH known_hosts file. A host the vault already knows with a different key is not
+    /// touched (that could hide a real attack) but counted as a conflict.
+    /// </summary>
+    public (int Added, int AlreadyKnown, int Conflicts) ImportKnownHosts(IReadOnlyDictionary<string, List<string>> hosts)
+    {
+        int added = 0, known = 0, conflicts = 0;
+        lock (_gate)
+        {
+            var data = Data();
+            foreach (var (id, fingerprints) in hosts)
+            {
+                if (fingerprints.Count == 0) continue;
+                if (!data.KnownHosts.TryGetValue(id, out var stored))
+                {
+                    data.KnownHosts[id] = string.Join(' ', fingerprints);
+                    added++;
+                    continue;
+                }
+                var current = KnownFingerprints(stored);
+                if (!fingerprints.Any(current.Contains)) { conflicts++; continue; }
+                // the file confirms the key we have: its other keys of the same host are trusted as well
+                data.KnownHosts[id] = string.Join(' ', current.Concat(fingerprints).Distinct(StringComparer.Ordinal));
+                known++;
+            }
+            if (added > 0 || known > 0) Save();
+        }
+        if (added > 0 || known > 0) Changed?.Invoke();
+        return (added, known, conflicts);
     }
 
     /// <summary>All known host keys ("host:port" -> fingerprint), alphabetical.</summary>

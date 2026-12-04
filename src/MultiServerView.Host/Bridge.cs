@@ -643,6 +643,22 @@ public sealed class Bridge : IDisposable
             // ---------------------------------------------------------- Known hosts, history
             case "knownhosts.list":
                 return _vault.ListKnownHosts().Select(kv => new { id = kv.Key, fingerprint = kv.Value }).ToList();
+            case "knownhosts.import":
+            {
+                // the text of a chosen file, or nothing = ~/.ssh/known_hosts of this user
+                var text = Opt(p, "text");
+                if (text.Length == 0)
+                {
+                    var path = KnownHostsImporter.DefaultPath();
+                    if (!File.Exists(path)) throw new FileNotFoundException($"There is no known_hosts file at {path}.");
+                    if (new FileInfo(path).Length > 4 * 1024 * 1024) throw new InvalidOperationException("The known_hosts file is too large.");
+                    text = await File.ReadAllTextAsync(path);
+                }
+                var hosts = _vault.List().Where(s => s.Protocol == Protocol.Ssh).Select(s => (s.Host, s.Port > 0 ? s.Port : 22));
+                var parsed = KnownHostsImporter.Parse(text, hosts);
+                var (added, alreadyKnown, conflicts) = _vault.ImportKnownHosts(parsed.Hosts);
+                return new { added, alreadyKnown, conflicts, skipped = parsed.Skipped, hashed = parsed.HashedMatched };
+            }
             case "knownhosts.clear":
                 return new { removed = _vault.ClearKnownHosts() };
             case "knownhosts.remove":
