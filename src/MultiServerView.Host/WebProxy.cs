@@ -65,7 +65,8 @@ internal sealed class WebProxySession : IDisposable
     private static readonly TimeSpan EntryTokenTtl = TimeSpan.FromSeconds(30);
     private static readonly object LoopbackPoolGate = new();
     private static readonly HashSet<string> UsedLoopbackIps = new(StringComparer.Ordinal);
-    private static readonly string[] LoopbackPool = Enumerable.Range(1, 32).Select(i => $"127.0.1.{i}").ToArray();
+    private static readonly bool UseLoopbackPool = false;
+    private static readonly string[] LoopbackPool =Enumerable.Range(1, 32).Select(i => $"127.0.1.{i}").ToArray();
 
     private static readonly HashSet<string> SkipRequest = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -174,8 +175,11 @@ internal sealed class WebProxySession : IDisposable
 
     private static (string Ip, bool Pooled) AcquireBindIp()
     {
-        // Linux routes all of 127.0.0.0/8 to lo: giving each tab its own 127.0.1.x host isolates browser cookies and SameSite per device.
-        if (OperatingSystem.IsWindows()) return ("127.0.0.1", false);
+        // The tab is shown in a frame of the app page (http://127.0.0.1:<port>). Another host (127.0.1.x) makes the frame cross-site:
+        // WebKit then neither stores nor sends the SameSite=Strict access cookie and every request is refused (MSV-COOKIE).
+        // Devices are kept apart by the per-device cookie prefix instead (WebRewriter.CookiePrefix). The pool stays off until
+        // there is a way to keep the frame same-site.
+        if (!UseLoopbackPool) return ("127.0.0.1", false);
         lock (LoopbackPoolGate)
         {
             foreach (var candidate in LoopbackPool)
